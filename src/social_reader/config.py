@@ -37,6 +37,14 @@ class Settings:
     asr_device: str = "auto"
     asr_compute_type: str = "int8"
 
+    douyin_cookies_file: str | None = None
+    x_cookies_file: str | None = None
+    bilibili_cookies_file: str | None = None
+    youtube_cookies_file: str | None = None
+    ffmpeg_path: str | None = None
+    ffprobe_path: str | None = None
+    keyframes_dir: str | None = None
+
     def __post_init__(self) -> None:
         base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
         if base_url:
@@ -75,6 +83,13 @@ class Settings:
             max_redirects = 5
         return cls(
             douyin_api_base_url=env.get("DOUYIN_API_BASE_URL"),
+            douyin_cookies_file=env.get("SOCIAL_READER_DOUYIN_COOKIES_FILE") or None,
+            x_cookies_file=env.get("SOCIAL_READER_X_COOKIES_FILE") or None,
+            bilibili_cookies_file=env.get("SOCIAL_READER_BILIBILI_COOKIES_FILE") or None,
+            youtube_cookies_file=env.get("SOCIAL_READER_YOUTUBE_COOKIES_FILE") or None,
+            ffmpeg_path=env.get("SOCIAL_READER_FFMPEG_PATH") or None,
+            ffprobe_path=env.get("SOCIAL_READER_FFPROBE_PATH") or None,
+            keyframes_dir=env.get("SOCIAL_READER_KEYFRAMES_DIR") or None,
             timeout_sec=timeout,
             max_redirects=max_redirects,
             asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "small",

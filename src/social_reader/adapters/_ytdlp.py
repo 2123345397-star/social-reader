@@ -1,22 +1,28 @@
 from collections.abc import Callable
 from datetime import UTC, datetime
+from logging import CRITICAL, Logger
+from pathlib import Path
 from typing import Any
 
 from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError, ExtractorError
 
 from ..config import Settings
+from ..cookies import with_cookie_access
 from ..schemas import Author, ErrorInfo, MediaItem, Platform, ResolveResult
 from ._fields import epoch_utc, http_url, identifier, integer, items, number, record, text
 
 Extract = Callable[[str, dict[str, Any]], dict[str, Any]]
+PRIVATE_LOGGER = Logger("social-reader.private", level=CRITICAL + 1)
 BILIBILI_REFERER = "https://www.bilibili.com/"
 
 
-def options(settings: Settings, platform: Platform) -> dict[str, Any]:
+def options(settings: Settings, platform: Platform, cookie: Path | None = None) -> dict[str, Any]:
     headers = {"User-Agent": settings.user_agent} if platform == "bilibili" else {}
     if platform == "bilibili":
         headers["Referer"] = BILIBILI_REFERER
     return {
+        **({"cookiefile": str(cookie), "logger": PRIVATE_LOGGER} if cookie else {}),
         "skip_download": True,
         "quiet": True,
         "no_warnings": True,
@@ -40,7 +46,7 @@ def access_error(exc: Exception, platform: Platform) -> ErrorInfo:
     )
     if any(term in reason for term in ("429", "too many requests", "rate limit", "412", "risk control")):
         return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests.")
-    if any(term in reason for term in ("sign in", "sign-in", "login", "log in", "private", "403", "blocked", "cookies", "members-only")):
+    if any(term in reason for term in ("sign in", "sign-in", "login", "log in", "private", "401", "403", "blocked", "cookies", "members-only")):
         return ErrorInfo(
             code="auth_required", message=f"{label} denied public access to this video.",
             hint="YouTube often blocks datacenter IPs. Residential connections work best." if platform == "youtube" else None,
@@ -117,3 +123,18 @@ def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str)
         public_metrics=metrics,
         media_urls=media,
     )
+
+
+def resolve_metadata(result: ResolveResult, settings: Settings, extractor: Extract | None,
+                     use_byo_cookie: bool) -> ResolveResult:
+    def attempt(cookie: Path | None) -> ResolveResult:
+        try:
+            info = (extractor or extract_info)(result.canonical_url, options(settings, result.platform, cookie))
+            if info:
+                return normalize(info, result.platform, result.id, result.canonical_url)
+            result.error = ErrorInfo(code="upstream_error", message="The platform returned no video metadata.")
+        except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+            result.error = access_error(exc, result.platform)
+        return result
+
+    return with_cookie_access(result.platform, settings, use_byo_cookie, result, attempt)

@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 Platform = Literal["douyin", "x", "bilibili", "youtube", "unknown"]
+KeyframePlatform = Platform | Literal["local"]
 ErrorCode = Literal[
     "invalid_input",
     "unsupported_domain",
@@ -15,6 +16,7 @@ ErrorCode = Literal[
     "not_implemented_phase",
     "no_transcript",
     "asr_unavailable",
+    "ffmpeg_unavailable",
 ]
 
 
@@ -72,6 +74,30 @@ class TranscriptResult(BaseModel):
     language: str | None = None
     full_text: str = ""
     segments: list[TranscriptSegment] = Field(default_factory=list)
+    auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
+    warnings: list[str] = Field(default_factory=list)
+    error: ErrorInfo | None = None
+
+
+class KeyframeItem(BaseModel):
+    index: int = Field(ge=1)
+    timestamp_sec: float | None = None
+    path: str
+    mime_type: Literal["image/jpeg"] = "image/jpeg"
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int
+
+
+class KeyframeResult(BaseModel):
+    ok: bool = True
+    platform: KeyframePlatform = "unknown"
+    id: str | None = None
+    canonical_url: str | None = None
+    source_type: Literal["url", "local_file", "unknown"] = "unknown"
+    duration_sec: float | None = None
+    output_dir: str | None = None
+    frames: list[KeyframeItem] = Field(default_factory=list)
     auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
     warnings: list[str] = Field(default_factory=list)
     error: ErrorInfo | None = None

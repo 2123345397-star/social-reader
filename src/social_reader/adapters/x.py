@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from ..config import Settings
+from ..cookies import cookie_hint
 from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult
 from ._fields import epoch_utc, hashtags, http_url, identifier, integer, items, number, record, text
 
@@ -135,6 +136,7 @@ def resolve_x(
     url: str,
     *,
     include_thread: bool = False,
+    use_byo_cookie: bool = False,
     settings: Settings | None = None,
     fetch_json: FetchJSON | None = None,
 ) -> ResolveResult:
@@ -148,6 +150,13 @@ def resolve_x(
     handle, tweet_id = match.group("handle", "id")
     handle = handle if handle and handle.lower() != "i" else None
     settings = settings or Settings.from_env()
+    canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
+
+    if use_byo_cookie:
+        message = ("resolve_link reads X through public FxEmbed without cookies. "
+                   "get_transcript and extract_keyframes use SOCIAL_READER_X_COOKIES_FILE with yt-dlp.")
+        return ResolveResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
+                             error=ErrorInfo(code="auth_required", message=message, hint=cookie_hint("x")))
 
     def fetch(path: str) -> tuple[int, dict]:
         try:
@@ -160,7 +169,6 @@ def resolve_x(
         payload = record(payload)
         return (integer(payload.get("code")) or status if status == 200 else status), payload
 
-    canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
     status, payload = fetch(f"/{handle}/status/{tweet_id}" if handle else f"/status/{tweet_id}")
     tweet = record(payload.get("tweet"))
     if status != 200 or not tweet:

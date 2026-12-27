@@ -1,6 +1,6 @@
 # social-reader
 
-An MIT-licensed MCP server and agent skill for reading public posts and video transcripts from a link or pasted share text. It runs over stdio without starting a desktop browser.
+An MIT-licensed MCP server and agent skill for reading social posts, transcripts, and video frames from a link or pasted share text. It runs over stdio without starting a desktop browser.
 
 支持抖音、X / Twitter、YouTube 和哔哩哔哩公开链接。
 
@@ -8,8 +8,15 @@ An MIT-licensed MCP server and agent skill for reading public posts and video tr
 | --- | --- |
 | `resolve_link` | Public metadata, metrics, and media URLs for X/Twitter, Douyin, YouTube, and Bilibili |
 | `get_transcript` | Timed subtitles when available, with optional local speech recognition |
+| `extract_keyframes` | JPEG frames from a video on any of the four platforms, or from a local file |
 
-## Windows startup / 启动
+## Access tiers
+
+1. **Tier 1 · Public access** reads post metadata and available subtitles without signing in.
+2. **Tier 2 · Local processing** uses an optional speech recognition backend for ASR and an external FFmpeg installation for JPEG frames.
+3. **Tier 3 · Optional local cookies** let the platform use your existing access when a public request is blocked or you explicitly select authenticated access.
+
+## Windows startup
 
 Install [uv](https://docs.astral.sh/uv/) and run this from the repository. uv provisions Python 3.11 or newer and installs the dependencies.
 
@@ -54,7 +61,34 @@ YouTube first uses `youtube-transcript-api` and falls back to yt-dlp subtitle me
 
 Set `allow_local_asr=true` to use an installed faster-whisper backend when subtitles are unavailable. Set `prefer_subtitles=false` to start with local ASR. The server downloads an available audio-only stream into a temporary directory and removes it after transcription. `SOCIAL_READER_ASR_MODEL`, `SOCIAL_READER_ASR_DEVICE`, and `SOCIAL_READER_ASR_COMPUTE_TYPE` default to `small`, `auto`, and `int8`. The base install returns `asr_unavailable` if the backend is missing. This project omits a packaged ASR extra because standard PyAV wheels used by faster-whisper contain GPL-enabled FFmpeg. [PyAV wheel build options](https://github.com/PyAV-Org/PyAV/blob/v19.1.0/scripts/build-deps)
 
-## Douyin configuration / 抖音配置
+## Video frames
+
+Install `ffmpeg` locally and put it on PATH, or set `SOCIAL_READER_FFMPEG_PATH` to its executable. The server also looks for `ffprobe` beside FFmpeg or on PATH. Set `SOCIAL_READER_FFPROBE_PATH` to override discovery. Neither binary is bundled or downloaded.
+
+Call `extract_keyframes` with a post URL, share text, supported video ID, or local video path. The default is six evenly spaced interior samples. Set `count` to 1–12 and `max_width` to 128–2048 (default 1024). Without a usable duration, FFmpeg samples sequentially and timestamps are null. Short or damaged videos can return fewer frames and a warning. Remote video acquisition is limited to 256 MiB and prefers streams up to 720p.
+
+```json
+{"url_or_local_path": "D:/Videos/demo.mp4", "count": 4, "max_width": 640, "include_images": true}
+```
+
+Each result includes absolute JPEG paths, pixel dimensions and file sizes. `include_images=true` also returns MCP image blocks. Use `false` for metadata alone. An explicit `output_dir` takes precedence over a run directory under `SOCIAL_READER_KEYFRAMES_DIR`. The default root is `social-reader/keyframes` inside the system temp directory. The server removes downloaded source videos after extraction and leaves the JPEGs for the caller.
+
+## Optional local cookies
+
+Set one or more file paths in the process environment or a local `.env`. Each path must point to a readable Netscape-format `cookies.txt` export of at most 2 MiB. Store exports outside the checkout and restrict access to your account.
+
+| Platform | Environment variable | Authenticated requests |
+| --- | --- | --- |
+| YouTube | `SOCIAL_READER_YOUTUBE_COOKIES_FILE` | Metadata, subtitles, ASR audio and video |
+| Bilibili | `SOCIAL_READER_BILIBILI_COOKIES_FILE` | Metadata, subtitles, ASR audio and video |
+| X/Twitter | `SOCIAL_READER_X_COOKIES_FILE` | yt-dlp transcript and keyframe acquisition |
+| Douyin | `SOCIAL_READER_DOUYIN_COOKIES_FILE` | Official mobile share page |
+
+By default the server starts with public access. A successful public read reports `auth_mode_used="no_login"`. On `auth_required` or `rate_limited`, eligible operations retry once with the configured platform export. Set `use_byo_cookie=true` for direct authenticated access, for example when resolving Bilibili formats above 480p. The account and upstream service determine which formats are available. A missing export produces an `auth_required` hint naming the environment variable.
+
+The server never reads browser profiles or supplies built-in accounts. It filters expired and unrelated domains before giving yt-dlp a temporary cookie jar. It never forwards BYO cookies to FxEmbed, the configured Douyin API, or the Douyin media CDN. X metadata always uses public FxEmbed. Cookie exports and `.env` must never be committed. The common export filenames and `.cookies/` directory are gitignored.
+
+## Douyin configuration
 
 By default, the adapter reads Douyin's public mobile share page. Login walls, rate limits, and empty pages can yield a structured error. For fuller metadata, optionally copy `.env.example` to `.env` and set `DOUYIN_API_BASE_URL=http://127.0.0.1:8000` to a trusted self-hosted service. The process environment takes precedence over `.env`. `SOCIAL_READER_TIMEOUT` sets the per-request timeout in seconds and `SOCIAL_READER_MAX_REDIRECTS` sets the redirect limit.
 
@@ -75,4 +109,4 @@ uv sync --dev
 uv run pytest -v
 ```
 
-Tests use mocked upstream responses and run offline.
+Tests use mocked platform responses. With FFmpeg and ffprobe on PATH, the suite generates a two-second video and checks four real JPEG frames. The stdio smoke test launches `uv run social-reader-mcp` and exercises MCP initialization and tool discovery.

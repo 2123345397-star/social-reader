@@ -1,8 +1,9 @@
 import re
 import socket
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from ipaddress import IPv6Address, ip_address, ip_network
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -119,11 +120,12 @@ def guarded_stream(
     resolver: Resolver | None = None,
     headers: dict[str, str] | None = None,
     domains: tuple[str, ...] | None = None,
+    pin_client: bool = False,
 ) -> Iterator[httpx.Response]:
     validate_url(url, resolve_dns=False, domains=domains)
     host = (urlsplit(url).hostname or "").removesuffix(".")
     addresses = _public_addresses(host, resolver)
-    if client is not None:
+    if client is not None and not pin_client:
         # A caller-supplied client owns its transport, including test transports.
         with client.stream(
             method, url, headers=headers, follow_redirects=False, timeout=timeout
@@ -135,15 +137,10 @@ def guarded_stream(
     address = min(addresses, key=lambda value: ":" in value)
     pinned_url = httpx.URL(url).copy_with(host=address)
     request_headers = {**(headers or {}), "Host": host}
-    with httpx.Client(trust_env=False) as direct_client:
-        with direct_client.stream(
-            method,
-            pinned_url,
-            headers=request_headers,
-            extensions={"sni_hostname": host},
-            follow_redirects=False,
-            timeout=timeout,
-        ) as response:
+    request = httpx.Request(method, pinned_url, headers=request_headers,
+                            extensions={"sni_hostname": host, "timeout": httpx.Timeout(timeout).as_dict()})
+    with (nullcontext(client) if client is not None else httpx.Client(trust_env=False)) as direct_client:
+        with closing(direct_client.send(request, stream=True, auth=None, follow_redirects=False)) as response:
             yield response
 
 
@@ -182,3 +179,39 @@ def resolve_redirects(
         except ValueError:
             raise UrlGuardError("invalid_input", "The redirect target is malformed.") from None
     raise UrlGuardError("redirect_limit", "The link exceeded the redirect limit.")
+
+
+MEDIA_LIMIT = 256 * 1024 * 1024
+
+
+def guarded_public_media_download(url: str, destination: Path, *, timeout: float, max_redirects: int,
+                                  headers: dict[str, str], resolver: Resolver | None = None,
+                                  client: httpx.Client | None = None) -> Path:
+    """Download a media URL supplied by the Douyin adapter, including rotating CDN hosts."""
+    media_headers = {k: v for k, v in headers.items() if k.lower() in {"user-agent", "referer"}}
+    try:
+        for hop in range(max_redirects + 1):
+            # Only the platform page is allowlisted. CDN hosts still pass all public URL and DNS checks.
+            host = (urlsplit(url).hostname or "").removesuffix(".")
+            with guarded_stream("GET", url, domains=(host,), timeout=timeout, resolver=resolver, client=client,
+                                pin_client=True, headers={**media_headers, "Accept-Encoding": "identity"}) as response:
+                if response.status_code in REDIRECT_STATUSES:
+                    if hop == max_redirects:
+                        raise UrlGuardError("redirect_limit", "The media exceeded the redirect limit.")
+                    if not (location := response.headers.get("Location")):
+                        raise UrlGuardError("upstream_error", "The media redirect has no location.")
+                    url = urljoin(url, location)
+                    continue
+                response.raise_for_status()
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise UrlGuardError("upstream_error", "The media response used an unexpected encoding.")
+                if int(response.headers.get("Content-Length", 0)) > MEDIA_LIMIT:
+                    raise UrlGuardError("upstream_error", "The video exceeds the 256 MB download limit.")
+                with destination.open("xb") as stream:
+                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                        if stream.tell() + len(chunk) > MEDIA_LIMIT:
+                            raise UrlGuardError("upstream_error", "The video exceeds the 256 MB download limit.")
+                        stream.write(chunk)
+                return destination
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        raise UrlGuardError("upstream_error", "Could not download the resolved Douyin video.") from None

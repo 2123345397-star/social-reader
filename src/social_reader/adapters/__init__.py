@@ -38,20 +38,20 @@ def routed_url(
 
 
 def resolve_link(
-    url_or_text: str, *, include_thread: bool = False, settings: Settings | None = None
+    url_or_text: str, *, include_thread: bool = False, use_byo_cookie: bool = False, settings: Settings | None = None
 ) -> ResolveResult:
     platform: Platform = "unknown"
     try:
         url = routed_url(url_or_text, settings=settings)
         platform = detect_platform(url)
         if platform == "x":
-            return resolve_x(url, include_thread=include_thread, settings=settings)
+            return resolve_x(url, include_thread=include_thread, settings=settings, use_byo_cookie=use_byo_cookie)
         if platform == "douyin":
-            return resolve_douyin(url, settings=settings)
+            return resolve_douyin(url, settings=settings, use_byo_cookie=use_byo_cookie)
         if platform == "youtube":
-            return resolve_youtube(url, settings=settings)
+            return resolve_youtube(url, settings=settings, use_byo_cookie=use_byo_cookie)
         if platform == "bilibili":
-            return resolve_bilibili(url, settings=settings)
+            return resolve_bilibili(url, settings=settings, use_byo_cookie=use_byo_cookie)
         raise UrlGuardError("unsupported_domain", "The link host is outside the supported domains.")
     except UrlGuardError as exc:
         return ResolveResult(

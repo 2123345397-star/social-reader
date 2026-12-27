@@ -1,5 +1,6 @@
 import re
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -8,11 +9,12 @@ from youtube_transcript_api import FetchedTranscript, RequestBlocked, YouTubeTra
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from ..config import Settings
+from ..cookies import with_cookie_access
 from ..schemas import ErrorInfo, ResolveResult, TranscriptResult, TranscriptSegment
 from ..url_guard import Resolver, UrlGuardError, extract_url, validate_url
 from ._fields import number, text
 from ._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, fill_transcript, read_tracks
-from ._ytdlp import Extract, access_error, extract_info, normalize, options
+from ._ytdlp import Extract, access_error, extract_info, options, resolve_metadata
 
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 YOUTUBE_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com")
@@ -47,16 +49,14 @@ def youtube_video_id(url: str) -> str:
 
 def resolve_youtube(
     url: str, *, settings: Settings | None = None, ytdlp_extract: Extract | None = None,
+    use_byo_cookie: bool = False,
 ) -> ResolveResult:
     result = ResolveResult(ok=False, platform="youtube")
     try:
         result.id = youtube_video_id(extract_url(url))
         result.canonical_url = canonical_youtube(result.id)
         settings = settings or Settings.from_env()
-        info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "youtube"))
-        if info:
-            return normalize(info, "youtube", result.id, result.canonical_url)
-        result.error = ErrorInfo(code="upstream_error", message="YouTube returned no video metadata.")
+        result = resolve_metadata(result, settings, ytdlp_extract, use_byo_cookie)
     except UrlGuardError as exc:
         result.error = ErrorInfo(code=exc.code, message=exc.message)
     except (DownloadError, ExtractorError, OSError, ValueError) as exc:
@@ -79,20 +79,8 @@ def _fetch_transcript(video_id: str, languages: Sequence[str], settings: Setting
         return tracks[0].fetch() if tracks else None
 
 
-def fetch_youtube_subtitles(
-    video_id: str, *, languages: Sequence[str] | None = None, settings: Settings | None = None,
-    transcript_fetcher: TranscriptFetcher | None = None, ytdlp_extract: Extract | None = None,
-    subtitle_downloader: SubtitleDownloader | None = None, http_client: httpx.Client | None = None,
-    resolver: Resolver | None = None,
-) -> TranscriptResult:
-    result = TranscriptResult(ok=False, platform="youtube")
-    if not VIDEO_ID.fullmatch(video_id):
-        result.error = ErrorInfo(code="invalid_input", message="Provide an 11-character YouTube video ID.")
-        return result
-    result.id = video_id
-    result.canonical_url = canonical_youtube(video_id)
-    settings = settings or Settings.from_env()
-    languages = DEFAULT_LANGUAGES if languages is None else languages
+def _public_captions(video_id: str, languages: Sequence[str], settings: Settings,
+                     transcript_fetcher: TranscriptFetcher | None, result: TranscriptResult) -> bool:
     try:
         fetched = (transcript_fetcher(video_id, languages) if transcript_fetcher
                    else _fetch_transcript(video_id, languages, settings))
@@ -106,22 +94,53 @@ def fetch_youtube_subtitles(
                         start_sec=start, end_sec=start + duration if duration is not None else None, text=caption,
                     ))
             if segments:
-                return fill_transcript(result, fetched.language_code, segments)
+                fill_transcript(result, fetched.language_code, segments)
+                return True
     except RequestBlocked:
         result.warnings.append(DATACENTER_WARNING)
     except (YouTubeTranscriptApiException, RequestException, ValueError, KeyError):
         pass
-    try:
-        info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "youtube") | {
-            "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
-        })
-    except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-        result.error = access_error(exc, "youtube")
-        if result.error.hint and result.error.hint not in result.warnings:
-            result.warnings.append(result.error.hint)
+    return False
+
+
+def fetch_youtube_subtitles(
+    video_id: str, *, languages: Sequence[str] | None = None, settings: Settings | None = None,
+    transcript_fetcher: TranscriptFetcher | None = None, ytdlp_extract: Extract | None = None,
+    subtitle_downloader: SubtitleDownloader | None = None, http_client: httpx.Client | None = None,
+    resolver: Resolver | None = None,
+    use_byo_cookie: bool = False,
+) -> TranscriptResult:
+    result = TranscriptResult(ok=False, platform="youtube")
+    if not VIDEO_ID.fullmatch(video_id):
+        result.error = ErrorInfo(code="invalid_input", message="Provide an 11-character YouTube video ID.")
         return result
-    return read_tracks(
-        result, info, languages, settings=settings, domains=SUBTITLE_DOMAINS,
-        headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
-        downloader=subtitle_downloader,
-    )
+    result.id = video_id
+    result.canonical_url = canonical_youtube(video_id)
+    settings = settings or Settings.from_env()
+    languages = DEFAULT_LANGUAGES if languages is None else languages
+
+    def attempt(cookie: Path | None) -> TranscriptResult:
+        if cookie is None and _public_captions(video_id, languages, settings, transcript_fetcher, result):
+            return result
+        try:
+            info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "youtube", cookie) | {
+                "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
+            })
+        except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+            result.error = access_error(exc, "youtube")
+            if result.error.hint and result.error.hint not in result.warnings:
+                result.warnings.append(result.error.hint)
+            return result
+        tracks = read_tracks(
+            result, info, languages, settings=settings, domains=SUBTITLE_DOMAINS,
+            headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
+            downloader=subtitle_downloader, use_cookie=cookie is not None,
+        )
+
+        if (cookie is None and tracks.error and tracks.error.code == "no_transcript"
+                and DATACENTER_WARNING in result.warnings):
+            tracks.error = ErrorInfo(code="rate_limited", message="YouTube blocked the public subtitle request.",
+                                     hint=DATACENTER_WARNING)
+        return tracks
+
+    return with_cookie_access("youtube", settings, use_byo_cookie, result, attempt)

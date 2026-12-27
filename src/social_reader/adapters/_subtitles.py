@@ -7,7 +7,8 @@ from urllib.parse import urljoin
 import httpx
 
 from ..config import Settings
-from ..schemas import ErrorInfo, TranscriptResult, TranscriptSegment
+from ..cookies import cookie_header_for
+from ..schemas import ErrorInfo, Platform, TranscriptResult, TranscriptSegment
 from ..url_guard import REDIRECT_STATUSES, Resolver, UrlGuardError, guarded_stream, validate_url
 from ._fields import items, number, record, text
 
@@ -65,12 +66,15 @@ def _json3_cue(event: dict) -> tuple[float | None, float | None, str]:
 
 def _download(
     url: str, settings: Settings, domains: tuple[str, ...], headers: dict[str, str],
-    client: httpx.Client | None, resolver: Resolver | None,
+    client: httpx.Client | None, resolver: Resolver | None, cookie_platform: Platform | None,
 ) -> bytes:
     for _ in range(settings.max_redirects + 1):
+        hop_headers = {**headers, "Accept-Encoding": "identity"}
+        if cookie_platform and (header := cookie_header_for(url, cookie_platform, settings)):
+            hop_headers["Cookie"] = header
         with guarded_stream(
             "GET", url, timeout=settings.timeout_sec, domains=domains, client=client, resolver=resolver,
-            headers={**headers, "Accept-Encoding": "identity"},
+            headers=hop_headers,
         ) as response:
             location = response.headers.get("Location")
             if response.status_code in REDIRECT_STATUSES and location:
@@ -116,7 +120,7 @@ def fill_transcript(
 def read_tracks(
     result: TranscriptResult, info: dict, languages: Sequence[str], *, settings: Settings,
     domains: tuple[str, ...], headers: dict[str, str], client: httpx.Client | None = None,
-    resolver: Resolver | None = None, downloader: SubtitleDownloader | None = None,
+    resolver: Resolver | None = None, downloader: SubtitleDownloader | None = None, use_cookie: bool = False,
 ) -> TranscriptResult:
     error = ErrorInfo(code="no_transcript", message="No usable public subtitles were found.")
     seen = set()
@@ -131,7 +135,8 @@ def read_tracks(
                 if not url:
                     continue
                 if downloader is None:
-                    raw = _download(url, settings, domains, headers, client, resolver)
+                    raw = _download(url, settings, domains, headers, client, resolver,
+                                    result.platform if use_cookie else None)
                 else:
                     validate_url(url, domains=domains, resolver=resolver)
                     raw = downloader(url, settings.timeout_sec)
@@ -141,6 +146,13 @@ def read_tracks(
                 return fill_transcript(result, language, segments)
         except UrlGuardError as exc:
             error = ErrorInfo(code=exc.code, message=exc.message)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in {401, 403, 429}:
+                error = ErrorInfo(code="rate_limited" if status == 429 else "auth_required",
+                                  message="The platform denied the subtitle request.")
+            else:
+                result.warnings.append(f"Could not read the {language} subtitle track.")
         except (httpx.HTTPError, OSError, ValueError):
             result.warnings.append(f"Could not read the {language} subtitle track.")
     result.ok = False

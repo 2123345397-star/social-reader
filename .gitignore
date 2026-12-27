@@ -8,3 +8,7 @@ build/
 .env
 .env.local
 .ruff_cache/
+cookies.txt
+*.cookies
+*.cookies.txt
+.cookies/

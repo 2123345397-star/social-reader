@@ -1,5 +1,6 @@
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -8,11 +9,12 @@ from yt_dlp.extractor.bilibili import BiliBiliIE as YtDlpBiliBiliIE
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from ..config import Settings
+from ..cookies import with_cookie_access
 from ..schemas import ErrorInfo, ResolveResult, TranscriptResult
 from ..url_guard import DOMAINS, Resolver, UrlGuardError, extract_url, resolve_redirects, validate_url
 from ._fields import items, record, text
 from ._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, read_tracks
-from ._ytdlp import Extract, access_error, extract_info, normalize, options
+from ._ytdlp import Extract, access_error, extract_info, options, resolve_metadata
 
 VIDEO_ID = re.compile(r"BV[0-9A-Za-z]{10}|av[0-9]+")
 VIDEO_PATH = re.compile(rf"/video/({VIDEO_ID.pattern})/?")
@@ -63,6 +65,8 @@ class BiliBiliIE(YtDlpBiliBiliIE):
                 tracks.setdefault(language, []).append({
                     "ext": "json", "url": f"https:{url}" if url.startswith("//") else url,
                 })
+        if not tracks and record(record(response).get("data")).get("need_login_subtitle"):
+            raise ExtractorError("Bilibili requires login for these subtitles.", expected=True)
         return tracks
 
 
@@ -79,6 +83,7 @@ def _extract_subtitle_metadata(url: str, options: dict) -> dict:
 def resolve_bilibili(
     url: str, *, settings: Settings | None = None, http_client: httpx.Client | None = None,
     resolver: Resolver | None = None, ytdlp_extract: Extract | None = None,
+    use_byo_cookie: bool = False,
 ) -> ResolveResult:
     result = ResolveResult(ok=False, platform="bilibili")
     try:
@@ -86,13 +91,11 @@ def resolve_bilibili(
         result.id, result.canonical_url = bilibili_target(
             extract_url(url), settings=settings, http_client=http_client, resolver=resolver,
         )
-        info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "bilibili"))
-        if info:
-            result = normalize(info, "bilibili", result.id, result.canonical_url)
-            if not any(media.height and media.height > 480 for media in result.media_urls if media.type == "video"):
-                result.warnings.append("Bilibili may cap playback at about 480p without sign-in.")
-        else:
-            result.error = ErrorInfo(code="upstream_error", message="Bilibili returned no video metadata.")
+        result = resolve_metadata(result, settings, ytdlp_extract, use_byo_cookie)
+        if result.ok and result.auth_mode_used == "no_login" and not any(
+            media.height and media.height > 480 for media in result.media_urls if media.type == "video"
+        ):
+            result.warnings.append("Bilibili may cap playback at about 480p without sign-in.")
     except UrlGuardError as exc:
         result.error = ErrorInfo(code=exc.code, message=exc.message)
     except (DownloadError, ExtractorError, OSError, ValueError) as exc:
@@ -104,6 +107,7 @@ def fetch_bilibili_subtitles(
     url_or_id: str, *, languages: Sequence[str] | None = None, settings: Settings | None = None,
     http_client: httpx.Client | None = None, resolver: Resolver | None = None,
     ytdlp_extract: Extract | None = None, subtitle_downloader: SubtitleDownloader | None = None,
+    use_byo_cookie: bool = False,
 ) -> TranscriptResult:
     result = TranscriptResult(ok=False, platform="bilibili")
     try:
@@ -112,18 +116,23 @@ def fetch_bilibili_subtitles(
         result.id, result.canonical_url = bilibili_target(
             url, settings=settings, http_client=http_client, resolver=resolver,
         )
-        extract_options = options(settings, "bilibili") | {
-            "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
-        }
-        info = (ytdlp_extract or _extract_subtitle_metadata)(result.canonical_url, extract_options)
     except UrlGuardError as exc:
         result.error = ErrorInfo(code=exc.code, message=exc.message)
         return result
-    except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-        result.error = access_error(exc, "bilibili")
-        return result
-    return read_tracks(
-        result, info, DEFAULT_LANGUAGES if languages is None else languages,
-        settings=settings, domains=SUBTITLE_DOMAINS, headers=extract_options["http_headers"],
-        client=http_client, resolver=resolver, downloader=subtitle_downloader,
-    )
+
+    def attempt(cookie: Path | None) -> TranscriptResult:
+        try:
+            extract_options = options(settings, "bilibili", cookie) | {
+                "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
+            }
+            info = (ytdlp_extract or _extract_subtitle_metadata)(result.canonical_url, extract_options)
+        except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+            result.error = access_error(exc, "bilibili")
+            return result
+        return read_tracks(
+            result, info, DEFAULT_LANGUAGES if languages is None else languages,
+            settings=settings, domains=SUBTITLE_DOMAINS, headers=extract_options["http_headers"],
+            client=http_client, resolver=resolver, downloader=subtitle_downloader, use_cookie=cookie is not None,
+        )
+
+    return with_cookie_access("bilibili", settings, use_byo_cookie, result, attempt)

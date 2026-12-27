@@ -1,17 +1,20 @@
 import json
 import re
+from pathlib import Path
 from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from ..config import Settings
+from ..cookies import cookie_header_for, cookie_hint, with_cookie_access
 from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult
 from ..url_guard import (
     DOMAINS,
     Resolver,
     UrlGuardError,
     extract_url,
+    guarded_public_media_download,
     guarded_stream,
     matches_domain,
     resolve_redirects,
@@ -30,7 +33,7 @@ API_HINT = (
     "Set DOUYIN_API_BASE_URL to a trusted self-hosted Evil0ctal/Douyin_TikTok_Download_API "
     "(Apache-2.0) deployment with public access to /api/v1/douyin/video or /api/hybrid/video_data."
 )
-MOBILE_HINT = f"{API_HINT} Optional BYO Cookie support is planned for Phase 3."
+MOBILE_HINT = f"{API_HINT} {cookie_hint('douyin')}"
 MOBILE_WARNING = "Used the Douyin mobile share page. DOUYIN_API_BASE_URL can provide fuller metadata."
 
 
@@ -201,12 +204,16 @@ def _api_post(
 
 
 def _mobile_page(
-    kind: str, post_id: str, settings: Settings, http_client: httpx.Client | None, resolver: Resolver | None
+    kind: str, post_id: str, settings: Settings, http_client: httpx.Client | None, resolver: Resolver | None,
+    use_cookie: bool,
 ) -> tuple[int, str]:
     url = f"https://www.iesdouyin.com/share/{kind}/{post_id}/"
+    headers = {"User-Agent": MOBILE_USER_AGENT}
+    if use_cookie and (header := cookie_header_for(url, "douyin", settings)):
+        headers["Cookie"] = header
     with guarded_stream(
         "GET", url, timeout=settings.timeout_sec, client=http_client, resolver=resolver,
-        headers={"User-Agent": MOBILE_USER_AGENT},
+        headers=headers,
     ) as response:
         if response.status_code != 200:
             return response.status_code, ""
@@ -224,6 +231,7 @@ def resolve_douyin(
     settings: Settings | None = None,
     http_client: httpx.Client | None = None,
     resolver: Resolver | None = None,
+    use_byo_cookie: bool = False,
 ) -> ResolveResult:
     settings = settings or Settings.from_env()
     post_id = None
@@ -252,38 +260,60 @@ def resolve_douyin(
             return error("invalid_input", "Provide a Douyin video or image note link with a numeric ID.")
         kind, post_id = post_parts
         canonical_url = _canonical(kind, post_id)
-
-        if settings.douyin_api_base_url:
-            status, post = _api_post(canonical_url, post_id, settings, http_client)
-            if status == 404:
-                return error("not_found", "The configured Douyin API could not find the post or endpoint.")
-            if status in {401, 403}:
-                return error("auth_required", "The configured Douyin API denied the request.")
-            if status == 429:
-                return error("rate_limited", "The configured Douyin API is rate limiting requests.")
-            if status != 200 or not post:
-                return error("upstream_error", "The configured Douyin API did not return usable post data.")
-        else:
-            status, html = _mobile_page(kind, post_id, settings, http_client, resolver)
-            if status in {404, 410}:
-                return error("not_found", "The Douyin mobile share page could not find the post.")
-            if status == 429:
-                return error("rate_limited", "The Douyin mobile share page is rate limiting requests.")
-            if status >= 400 and status not in {401, 403}:
-                return error("upstream_error", "The Douyin mobile share page returned an error.")
-            post = _mobile_post(html)
-            if not post:
-                if re.search(r"captcha|访问频繁|安全验证|人机验证", html, re.IGNORECASE):
-                    return error("rate_limited", "The Douyin mobile share page presented a rate limit or challenge.")
-                return error("auth_required", "The Douyin mobile share page did not expose public post data.")
     except UrlGuardError as exc:
         return error(exc.code, exc.message)
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        return error("upstream_error", "Could not read usable data from the Douyin upstream.")
 
-    if (returned_id := identifier(post.get("aweme_id"))) and returned_id != post_id:
-        return error("upstream_error", "Douyin returned data for a different post.")
-    result = _normalize(post, kind, post_id)
-    if not settings.douyin_api_base_url:
-        result.warnings.append(MOBILE_WARNING)
-    return result
+    def attempt(cookie: Path | None) -> ResolveResult:
+        try:
+            if settings.douyin_api_base_url and cookie is None:
+                status, post = _api_post(canonical_url, post_id, settings, http_client)
+                if status == 404:
+                    return error("not_found", "The configured Douyin API could not find the post or endpoint.")
+                if status in {401, 403}:
+                    return error("auth_required", "The configured Douyin API denied the request.")
+                if status == 429:
+                    return error("rate_limited", "The configured Douyin API is rate limiting requests.")
+                if status != 200 or not post:
+                    return error("upstream_error", "The configured Douyin API did not return usable post data.")
+            else:
+                status, html = _mobile_page(kind, post_id, settings, http_client, resolver, cookie is not None)
+                if status in {404, 410}:
+                    return error("not_found", "The Douyin mobile share page could not find the post.")
+                if status == 429:
+                    return error("rate_limited", "The Douyin mobile share page is rate limiting requests.")
+                if status >= 400 and status not in {401, 403}:
+                    return error("upstream_error", "The Douyin mobile share page returned an error.")
+                post = _mobile_post(html)
+                if not post:
+                    if re.search(r"captcha|访问频繁|安全验证|人机验证", html, re.IGNORECASE):
+                        return error("rate_limited", "The Douyin mobile share page presented a rate limit or challenge.")
+                    return error("auth_required", "The Douyin mobile share page did not expose public post data.")
+        except UrlGuardError as exc:
+            return error(exc.code, exc.message)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            return error("upstream_error", "Could not read usable data from the Douyin upstream.")
+
+        if (returned_id := identifier(post.get("aweme_id"))) and returned_id != post_id:
+            return error("upstream_error", "Douyin returned data for a different post.")
+        result = _normalize(post, kind, post_id)
+        if cookie or not settings.douyin_api_base_url:
+            result.warnings.append(MOBILE_WARNING)
+        return result
+
+    return with_cookie_access("douyin", settings, use_byo_cookie,
+                              ResolveResult(ok=False, platform="douyin", id=post_id, canonical_url=canonical_url),
+                              attempt)
+
+
+def download_douyin_video(post: ResolveResult, directory: Path, settings: Settings,
+                          client: httpx.Client | None, resolver: Resolver | None) -> Path:
+    for media in post.media_urls:
+        if media.type == "video":
+            return guarded_public_media_download(
+                media.url, directory / "video", timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
+                headers={"User-Agent": MOBILE_USER_AGENT, "Referer": "https://www.douyin.com/"},
+                client=client, resolver=resolver,
+            )
+    if any(media.type == "image" for media in post.media_urls):
+        raise UrlGuardError("invalid_input", "This Douyin post is an image note rather than a video.")
+    raise UrlGuardError("not_found", "The Douyin post has no video stream.")
