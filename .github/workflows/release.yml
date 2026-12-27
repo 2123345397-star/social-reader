@@ -1,0 +1,60 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/social-reader
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Verify tests and zero GPL/AGPL before publishing
+        run: |
+          uv sync --dev --frozen
+          uv run pytest -v
+          uv run python - <<'PY'
+          import importlib.metadata as m
+          import sys
+
+          bad = []
+          for dist in m.distributions():
+              meta = dist.metadata
+              fields = [
+                  meta.get("License-Expression") or "",
+                  meta.get("License") or "",
+                  *(c for c in (meta.get_all("Classifier") or []) if "License" in c),
+              ]
+              text = " ".join(fields)
+              upper = text.upper()
+              if any(tok in upper for tok in ("GPL", "AGPL")) and "LGPL" not in upper:
+                  bad.append((meta.get("Name"), dist.version, text[:120]))
+
+          if bad:
+              print("Disallowed copyleft licenses detected:", bad, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
