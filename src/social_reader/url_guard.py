@@ -1,0 +1,178 @@
+import re
+import socket
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from ipaddress import IPv6Address, ip_address, ip_network
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from .schemas import ErrorCode, Platform
+
+DOMAINS: dict[Platform, tuple[str, ...]] = {
+    "douyin": ("douyin.com", "iesdouyin.com"),
+    "x": ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "t.co"),
+    "bilibili": ("bilibili.com", "b23.tv"),
+    "youtube": ("youtube.com", "youtu.be"),
+}
+Resolver = Callable[[str], Iterable[str]]
+URL_PATTERN = re.compile(r"""https?://[^\s<>"'“”‘’，。！？]+""", re.IGNORECASE)
+TRAILING_PUNCTUATION = """，。！？）】》」』)]}>”’'",.;"""
+HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+IPV6_TRANSITION_NETWORKS = tuple(
+    ip_network(network) for network in ("64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2002::/16")
+)
+
+
+class UrlGuardError(Exception):
+    def __init__(self, code: ErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def extract_url(url_or_text: str) -> str:
+    match = URL_PATTERN.search(url_or_text)
+    if match is None:
+        raise UrlGuardError("invalid_input", "Provide an HTTP(S) link or share text containing one.")
+    return match.group().rstrip(TRAILING_PUNCTUATION)
+
+
+def matches_domain(host: str, domain: str) -> bool:
+    return host == domain or host.endswith(f".{domain}")
+
+
+def is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(ip, IPv6Address):
+        if ip.scope_id:
+            return False
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.is_site_local or any(ip in net for net in IPV6_TRANSITION_NETWORKS):
+            return False
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def _resolve_host(host: str) -> Iterable[str]:
+    return (address[0] for *_, address in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
+
+
+def _public_addresses(host: str, resolver: Resolver | None) -> list[str]:
+    try:
+        addresses = list((resolver or _resolve_host)(host))
+    except OSError:
+        raise UrlGuardError("upstream_error", "Could not resolve the upstream hostname.") from None
+    if not addresses:
+        raise UrlGuardError("upstream_error", "The upstream hostname has no addresses.")
+    if not all(is_public_ip(address) for address in addresses):
+        raise UrlGuardError("ssrf_blocked", "The hostname resolved to a non-public address.")
+    return addresses
+
+
+def validate_url(url: str, *, resolve_dns: bool = True, resolver: Resolver | None = None) -> str:
+    if any(char.isspace() or ord(char) < 32 or char in "\\\x7f" for char in url):
+        raise UrlGuardError("invalid_input", "The URL contains invalid characters.")
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").removesuffix(".")
+        port = parts.port
+    except ValueError:
+        raise UrlGuardError("invalid_input", "The URL is malformed.") from None
+
+    if parts.scheme not in {"http", "https"} or not host:
+        raise UrlGuardError("invalid_input", "The URL must use HTTP(S) and contain a hostname.")
+    if parts.username is not None or parts.password is not None:
+        raise UrlGuardError("ssrf_blocked", "Credentials in URLs are blocked.")
+    try:
+        ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise UrlGuardError("ssrf_blocked", "Literal IP addresses are blocked.")
+    if len(host) > 253 or not all(HOST_LABEL.fullmatch(label) for label in host.split(".")):
+        raise UrlGuardError("invalid_input", "The URL hostname is malformed.")
+    if not any(matches_domain(host, domain) for domains in DOMAINS.values() for domain in domains):
+        raise UrlGuardError("unsupported_domain", "The link host is outside the supported domains.")
+    if port not in (None, 443 if parts.scheme == "https" else 80):
+        raise UrlGuardError("ssrf_blocked", "Only the standard HTTP and HTTPS ports are allowed.")
+    if resolve_dns:
+        _public_addresses(host, resolver)
+    return url
+
+
+@contextmanager
+def guarded_stream(
+    method: str,
+    url: str,
+    *,
+    timeout: float,
+    client: httpx.Client | None = None,
+    resolver: Resolver | None = None,
+    headers: dict[str, str] | None = None,
+) -> Iterator[httpx.Response]:
+    validate_url(url, resolve_dns=False)
+    host = (urlsplit(url).hostname or "").removesuffix(".")
+    addresses = _public_addresses(host, resolver)
+    if client is not None:
+        # A caller-supplied client owns its transport, including test transports.
+        with client.stream(
+            method, url, headers=headers, follow_redirects=False, timeout=timeout
+        ) as response:
+            yield response
+        return
+
+    # Connect to the checked address without a second lookup. Keep Host and TLS SNI.
+    address = min(addresses, key=lambda value: ":" in value)
+    pinned_url = httpx.URL(url).copy_with(host=address)
+    request_headers = {**(headers or {}), "Host": host}
+    with httpx.Client(trust_env=False) as direct_client:
+        with direct_client.stream(
+            method,
+            pinned_url,
+            headers=request_headers,
+            extensions={"sni_hostname": host},
+            follow_redirects=False,
+            timeout=timeout,
+        ) as response:
+            yield response
+
+
+def resolve_redirects(
+    url: str,
+    *,
+    max_redirects: int = 5,
+    timeout: float = 15.0,
+    client: httpx.Client | None = None,
+    resolver: Resolver | None = None,
+    user_agent: str | None = None,
+) -> str:
+    headers = {"User-Agent": user_agent} if user_agent else None
+    for hop in range(max_redirects + 1):
+        try:
+            for method in ("HEAD", "GET"):
+                with guarded_stream(
+                    method, url, timeout=timeout, client=client, resolver=resolver, headers=headers
+                ) as response:
+                    status = response.status_code
+                    location = response.headers.get("Location")
+                if method == "GET" or status not in {405, 403, 501}:
+                    break
+        except httpx.HTTPError:
+            raise UrlGuardError("upstream_error", "Could not resolve the short link.") from None
+        if status not in REDIRECT_STATUSES:
+            # A post URL can still supply an ID when its public page requires login.
+            return url
+        if not location:
+            raise UrlGuardError("upstream_error", "A redirect response did not include a location.")
+        if hop == max_redirects:
+            raise UrlGuardError("redirect_limit", "The link exceeded the redirect limit.")
+        try:
+            url = urljoin(url, location)
+        except ValueError:
+            raise UrlGuardError("invalid_input", "The redirect target is malformed.") from None
+    raise UrlGuardError("redirect_limit", "The link exceeded the redirect limit.")

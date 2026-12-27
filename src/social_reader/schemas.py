@@ -1,0 +1,55 @@
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+Platform = Literal["douyin", "x", "bilibili", "youtube", "unknown"]
+ErrorCode = Literal[
+    "invalid_input",
+    "unsupported_domain",
+    "ssrf_blocked",
+    "redirect_limit",
+    "not_found",
+    "auth_required",
+    "rate_limited",
+    "upstream_error",
+    "not_implemented_phase",
+]
+
+
+class Author(BaseModel):
+    name: str | None = None
+    handle: str | None = None
+    id: str | None = None
+    url: str | None = None
+
+
+class MediaItem(BaseModel):
+    type: Literal["video", "image", "audio", "unknown"]
+    url: str
+    cover_url: str | None = None
+    width: int | None = None
+    height: int | None = None
+    duration_sec: float | None = None
+
+
+class ErrorInfo(BaseModel):
+    code: ErrorCode
+    message: str
+    hint: str | None = None
+
+
+class ResolveResult(BaseModel):
+    ok: bool = True
+    platform: Platform
+    id: str | None = None
+    canonical_url: str | None = None
+    title: str | None = None
+    author: Author | None = None
+    published_at: str | None = None
+    text_content: str = ""
+    tags: list[str] = Field(default_factory=list)
+    public_metrics: dict[str, int] = Field(default_factory=dict)
+    media_urls: list[MediaItem] = Field(default_factory=list)
+    auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
+    warnings: list[str] = Field(default_factory=list)
+    error: ErrorInfo | None = None
