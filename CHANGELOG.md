@@ -2,6 +2,19 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- **Audio extraction & A/V beat-sync analysis (`extract_audio` MCP tool & `social-reader audio` CLI)**: Extracts compressed mono MP3 tracks via local FFmpeg (optionally embedded up to 5 MB as MCP `AudioContent` with `include_audio=true`) and computes zero-dependency PCM energy/onset beats, estimated BPM, FFmpeg video scene cuts, beat-to-cut alignment (`av_sync_ratio`, `beat_count`, `scene_cut_count`), and `pacing_summary`.
+- **Token-saving defaults across MCP & CLI**:
+  - `extract_keyframes` MCP tool now defaults to `contact_sheet=true` (1 tiled grid image instead of 6 separate images, saving ~75–83% vision tokens; pass `contact_sheet=false` for individual frames).
+  - `get_transcript` MCP tool and `social-reader transcript` CLI now default to `include_segments=false` (omitting duplicated per-cue segment objects to save ~60–70% tokens on long videos; pass `include_segments=true` / `--segments` when timestamps are needed).
+  - `extract_audio` defaults to `include_events=false` and `include_audio=false` (compact BPM & sync summary instead of hundreds of raw timestamps; pass `include_events=true` / `--events` for full timestamp arrays).
+  - Compact JSON serialization (`separators=(",", ":")`) across all 4 MCP tools and CLI output.
+
+### Fixed
+- **Douyin PCDN edge redirects**: Allowed HTTPS `*443` media CDN ports (e.g. `:20443`) exclusively inside `guarded_public_media_download` while keeping user-facing URL validation strictly on ports 80/443.
+
 ## [0.1.2] - 2026-12-27
 
 ### Added

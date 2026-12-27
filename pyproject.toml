@@ -1,12 +1,12 @@
 [project]
 name = "social-reader"
-version = "0.1.2"
-description = "Read public social media links, transcripts, and video keyframes through MCP"
+version = "0.2.0"
+description = "Read public social media posts, transcripts, keyframes, and audio A/V sync via MCP and CLI"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["mcp", "fastmcp", "social-media", "douyin", "twitter", "x", "youtube", "bilibili", "transcript", "keyframes"]
+keywords = ["mcp", "fastmcp", "social-media", "douyin", "twitter", "x", "youtube", "bilibili", "transcript", "keyframes", "audio", "av-sync"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

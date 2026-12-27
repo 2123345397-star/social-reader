@@ -1,7 +1,16 @@
 import json
 
 from social_reader import cli
-from social_reader.schemas import ErrorInfo, KeyframeItem, KeyframeResult, ResolveResult, TranscriptResult
+from social_reader.schemas import (
+    AudioAnalysis,
+    AudioResult,
+    ErrorInfo,
+    KeyframeItem,
+    KeyframeResult,
+    ResolveResult,
+    TranscriptResult,
+    TranscriptSegment,
+)
 
 
 def test_cli_resolve_outputs_json_and_exit_code(monkeypatch, capsys):
@@ -49,3 +58,44 @@ def test_cli_keyframes_contact_sheet_and_window(monkeypatch, capsys):
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True and payload["contact_sheet_path"] == "out/sheet.jpg"
+
+
+def test_cli_audio_flags(monkeypatch, capsys):
+    def fake_audio(src, *, start_sec, end_sec, analyze_sync, include_events, output_dir, use_byo_cookie):
+        assert src == "demo.mp4" and start_sec == 2.0 and end_sec == 12.0
+        assert analyze_sync is False and include_events is True and output_dir == "out" and use_byo_cookie is True
+        return AudioResult(
+            platform="local",
+            source_type="local_file",
+            audio_path="out/track.mp3",
+            size_bytes=42,
+            analysis=AudioAnalysis(estimated_bpm=124.0),
+        )
+
+    monkeypatch.setattr(cli, "extract_audio", fake_audio)
+    code = cli.main(["audio", "demo.mp4", "--start", "2", "--end", "12", "--no-sync", "--events", "--out", "out", "--byo-cookie"])
+    assert code == 0
+    raw = capsys.readouterr().out
+    assert "\n" not in raw.strip()
+    payload = json.loads(raw)
+    assert payload["ok"] is True and payload["audio_path"] == "out/track.mp3"
+
+
+def test_cli_transcript_segments_omitted_by_default(monkeypatch, capsys):
+    def fake_transcript(*args, **kwargs):
+        return TranscriptResult(
+            platform="youtube",
+            id="jNQXAC9IVRw",
+            source="subtitles",
+            full_text="hi there",
+            segments=[TranscriptSegment(start_sec=0.0, end_sec=1.0, text="hi there")],
+        )
+
+    monkeypatch.setattr(cli, "get_transcript", fake_transcript)
+    assert cli.main(["transcript", "yt:jNQXAC9IVRw"]) == 0
+    compact = json.loads(capsys.readouterr().out)
+    assert compact["segments"] == [] and compact["full_text"] == "hi there"
+
+    assert cli.main(["transcript", "yt:jNQXAC9IVRw", "--segments"]) == 0
+    full = json.loads(capsys.readouterr().out)
+    assert len(full["segments"]) == 1

@@ -1,13 +1,16 @@
 import base64
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, ImageContent, TextContent
+from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from pydantic import SkipValidation
 
 from .adapters import resolve_link as read_link
+from .audio import MAX_AUDIO_EMBED_BYTES
+from .audio import extract_audio as read_audio
 from .config import Settings
 from .keyframes import extract_keyframes as read_keyframes
 from .transcript import get_transcript as read_transcript
@@ -15,6 +18,14 @@ from .url_guard import UrlGuardError, guarded_public_image_bytes
 
 mcp = FastMCP("social-reader")
 MAX_EMBEDDED_POST_IMAGES = 4
+
+
+def _tool_result(payload: dict[str, Any], media: Sequence[ImageContent | AudioContent] = ()) -> CallToolResult:
+    compact_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return CallToolResult(
+        content=[TextContent(type="text", text=compact_json), *media],
+        structuredContent=payload,
+    )
 
 
 def _load_post_images(image_urls: list[str], settings: Settings) -> tuple[list[ImageContent], list[str]]:
@@ -57,11 +68,7 @@ def resolve_link(
         if image_urls:
             images, extra_warnings = _load_post_images(image_urls, Settings.from_env())
             result.warnings.extend(extra_warnings)
-    payload = result.model_dump(mode="json")
-    return CallToolResult(
-        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False)), *images],
-        structuredContent=payload,
-    )
+    return _tool_result(result.model_dump(mode="json"), images)
 
 
 @mcp.tool()
@@ -70,17 +77,30 @@ def get_transcript(
     prefer_subtitles: bool = True,
     languages: list[str] | None = None,
     allow_local_asr: bool = False,
+    include_segments: bool = False,
     use_byo_cookie: bool = False,
-) -> dict[str, Any]:
+) -> CallToolResult:
     """Read timed speech captions for a video link, share text, or platform-prefixed ID.
 
     Pass language codes in preference order. Subtitles/captions are tried first;
     enable allow_local_asr to transcribe audio locally when captions are unavailable.
+    By default, per-cue segments are omitted to save tokens (full_text is always returned);
+    set include_segments=True when you need per-cue timestamps (e.g. for keyframe windows).
     """
-    return read_transcript(
-        url_or_id, prefer_subtitles=prefer_subtitles, languages=languages, allow_local_asr=allow_local_asr,
+    result = read_transcript(
+        url_or_id,
+        prefer_subtitles=prefer_subtitles,
+        languages=languages,
+        allow_local_asr=allow_local_asr,
         use_byo_cookie=use_byo_cookie,
-    ).model_dump(mode="json")
+    )
+    if result.ok and not include_segments and result.segments:
+        dropped = len(result.segments)
+        result.segments = []
+        result.warnings.append(
+            f"Omitted {dropped} per-cue segments to save tokens; pass include_segments=true for timestamps."
+        )
+    return _tool_result(result.model_dump(mode="json"))
 
 
 @mcp.tool()
@@ -90,16 +110,17 @@ def extract_keyframes(
     max_width: SkipValidation[int] = 1024,
     start_sec: float | None = None,
     end_sec: float | None = None,
-    contact_sheet: bool = False,
+    contact_sheet: bool = True,
     output_dir: str | None = None,
     include_images: bool = True,
     use_byo_cookie: bool = False,
 ) -> CallToolResult:
     """Sample 1–12 JPEG frames from a social video or local file.
 
-    Use start_sec/end_sec to target a specific segment of a long video. Set
-    contact_sheet=True to tile all sampled frames into a single grid image to
-    save vision tokens. Disable include_images for metadata only.
+    Defaults to contact_sheet=True (tiling all sampled frames into 1 single JPEG grid)
+    to save vision tokens. Set contact_sheet=False for individual full-width frames,
+    start_sec/end_sec to target a specific segment of a long video, or
+    include_images=False for metadata only.
     """
     result = read_keyframes(
         url_or_local_path,
@@ -111,7 +132,7 @@ def extract_keyframes(
         output_dir=output_dir,
         use_byo_cookie=use_byo_cookie,
     )
-    images = []
+    images: list[ImageContent] = []
     if result.ok and include_images:
         try:
             paths = [Path(result.contact_sheet_path)] if result.contact_sheet_path else [Path(frame.path) for frame in result.frames]
@@ -121,11 +142,50 @@ def extract_keyframes(
             ]
         except OSError:
             result.warnings.append("The generated images could not be read for embedding.")
-    payload = result.model_dump(mode="json")
-    return CallToolResult(
-        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False)), *images],
-        structuredContent=payload,
+    return _tool_result(result.model_dump(mode="json"), images)
+
+
+@mcp.tool()
+def extract_audio(
+    url_or_local_path: str,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    analyze_sync: bool = True,
+    include_events: bool = False,
+    include_audio: bool = False,
+    output_dir: str | None = None,
+    use_byo_cookie: bool = False,
+) -> CallToolResult:
+    """Extract a compressed MP3 audio track and analyze BPM, beats, and video scene-cut A/V sync.
+
+    Defaults to concise summary metrics (estimated_bpm, beat_count, scene_cut_count,
+    av_sync_ratio, pacing_summary) to save tokens. Set include_events=True for raw
+    beat/scene-cut timestamp arrays, or include_audio=True to embed the MP3 (up to 5 MB)
+    as MCP AudioContent for native audio models.
+    """
+    result = read_audio(
+        url_or_local_path,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        analyze_sync=analyze_sync,
+        include_events=include_events,
+        output_dir=output_dir,
+        use_byo_cookie=use_byo_cookie,
     )
+    blocks: list[AudioContent] = []
+    if result.ok and include_audio and result.audio_path:
+        path = Path(result.audio_path)
+        try:
+            raw = path.read_bytes()
+            if len(raw) <= MAX_AUDIO_EMBED_BYTES:
+                blocks.append(AudioContent(type="audio", mimeType="audio/mpeg", data=base64.b64encode(raw).decode("ascii")))
+            else:
+                result.warnings.append(
+                    f"Audio exceeds the {MAX_AUDIO_EMBED_BYTES // (1024 * 1024)} MB MCP embed limit; read audio_path directly."
+                )
+        except OSError:
+            result.warnings.append("The extracted audio file could not be read for embedding.")
+    return _tool_result(result.model_dump(mode="json"), blocks)
 
 
 def main() -> None:

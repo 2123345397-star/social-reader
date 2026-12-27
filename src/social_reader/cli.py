@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 from . import __version__
 from .adapters import resolve_link
+from .audio import extract_audio
 from .keyframes import extract_keyframes
 from .transcript import get_transcript
 
@@ -27,6 +28,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_transcript.add_argument("--lang", action="append", dest="languages", help="Preferred language code (repeatable).")
     p_transcript.add_argument("--no-subtitles", action="store_true", help="Skip subtitle lookup and go straight to local ASR.")
     p_transcript.add_argument("--asr", action="store_true", help="Allow optional local faster-whisper ASR fallback.")
+    p_transcript.add_argument("--segments", action="store_true", help="Include raw per-cue timestamp segments (omitted by default to save tokens).")
     p_transcript.add_argument("--byo-cookie", action="store_true", help="Request direct local BYO cookie access.")
 
     p_frames = sub.add_parser("keyframes", help="Sample JPEG keyframes or a token-saving contact sheet via local FFmpeg.")
@@ -38,6 +40,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_frames.add_argument("--contact-sheet", action="store_true", help="Tile sampled frames into a single JPEG grid.")
     p_frames.add_argument("--out", default=None, help="Optional output directory for generated JPEGs.")
     p_frames.add_argument("--byo-cookie", action="store_true", help="Request direct local BYO cookie access.")
+
+    p_audio = sub.add_parser("audio", help="Extract compressed MP3 audio and analyze BPM, beats, and A/V scene-cut sync.")
+    p_audio.add_argument("url_or_local_path", help="Video/audio URL, share text, supported ID, or local file path.")
+    p_audio.add_argument("--start", type=float, default=None, help="Optional clip start in seconds.")
+    p_audio.add_argument("--end", type=float, default=None, help="Optional clip end in seconds.")
+    p_audio.add_argument("--no-sync", action="store_true", help="Skip beat/scene-cut A/V sync analysis (audio only).")
+    p_audio.add_argument("--events", action="store_true", help="Include raw beat and scene-cut timestamp arrays (summary only by default).")
+    p_audio.add_argument("--out", default=None, help="Optional output directory for the extracted MP3.")
+    p_audio.add_argument("--byo-cookie", action="store_true", help="Request direct local BYO cookie access.")
 
     return parser
 
@@ -60,7 +71,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_local_asr=args.asr,
             use_byo_cookie=args.byo_cookie,
         )
-    else:
+        if result.ok and not args.segments and result.segments:
+            dropped = len(result.segments)
+            result.segments = []
+            result.warnings.append(
+                f"Omitted {dropped} per-cue segments to save tokens; pass --segments for timestamps."
+            )
+    elif args.command == "keyframes":
         result = extract_keyframes(
             args.url_or_local_path,
             count=args.count,
@@ -71,8 +88,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_dir=args.out,
             use_byo_cookie=args.byo_cookie,
         )
+    else:
+        result = extract_audio(
+            args.url_or_local_path,
+            start_sec=args.start,
+            end_sec=args.end,
+            analyze_sync=not args.no_sync,
+            include_events=args.events,
+            output_dir=args.out,
+            use_byo_cookie=args.byo_cookie,
+        )
 
-    print(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    print(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")))
     return 0 if result.ok else 1
 
 

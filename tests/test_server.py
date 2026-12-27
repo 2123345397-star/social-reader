@@ -7,12 +7,20 @@ from shutil import which
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import CallToolResult, ImageContent, TextContent
+from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from social_reader import adapters, server
 from social_reader.config import Settings
-from social_reader.schemas import KeyframeItem, KeyframeResult, ResolveResult, TranscriptResult
+from social_reader.schemas import (
+    AudioAnalysis,
+    AudioResult,
+    KeyframeItem,
+    KeyframeResult,
+    ResolveResult,
+    TranscriptResult,
+    TranscriptSegment,
+)
 from social_reader.server import mcp, resolve_link
 from social_reader.url_guard import UrlGuardError
 
@@ -41,7 +49,9 @@ def test_tool_invocation_and_registration(monkeypatch):
     async def run_session():
         async with create_connected_server_and_client_session(mcp) as client:
             tools = await client.list_tools()
-            assert {tool.name for tool in tools.tools} == {"resolve_link", "get_transcript", "extract_keyframes"}
+            assert {tool.name for tool in tools.tools} == {
+                "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
+            }
             response = await client.call_tool(
                 "resolve_link", {"url_or_text": "Read https://x.com/a/status/123.", "include_thread": True}
             )
@@ -67,7 +77,9 @@ def test_stdio_tool_registration(tmp_path):
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as client:
                 await client.initialize()
-                assert {tool.name for tool in (await client.list_tools()).tools} == {"resolve_link", "get_transcript", "extract_keyframes"}
+                assert {tool.name for tool in (await client.list_tools()).tools} == {
+                    "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
+                }
                 response = await client.call_tool("get_transcript", {"url_or_id": "12345"})
                 assert not response.isError
                 assert response.structuredContent["error"]["code"] == "invalid_input"
@@ -210,3 +222,74 @@ def test_extract_keyframes_contact_sheet_embeds_single_image(tmp_path, monkeypat
     assert isinstance(reply.content[1], ImageContent)
     assert reply.structuredContent["contact_sheet_path"] == str(sheet)
     assert len(reply.structuredContent["frames"]) == 4
+
+
+@pytest.mark.parametrize("include_audio", [True, False])
+def test_extract_audio_multimodal_result(tmp_path, monkeypatch, include_audio):
+    mp3 = tmp_path / "track.mp3"
+    mp3.write_bytes(b"ID3audio-sample")
+    result = AudioResult(
+        platform="local",
+        source_type="local_file",
+        duration_sec=4.0,
+        audio_path=str(mp3),
+        size_bytes=mp3.stat().st_size,
+        analysis=AudioAnalysis(estimated_bpm=120.0, av_sync_ratio=1.0),
+    )
+    monkeypatch.setattr(server, "read_audio", lambda *args, **kwargs: result)
+    reply = asyncio.run(
+        mcp.call_tool("extract_audio", {"url_or_local_path": "clip.mp4", "include_audio": include_audio})
+    )
+    assert isinstance(reply, CallToolResult)
+    assert json.loads(reply.content[0].text) == reply.structuredContent == result.model_dump(mode="json")
+    encoded = base64.b64encode(mp3.read_bytes()).decode("ascii")
+    assert encoded not in json.dumps(reply.structuredContent)
+    assert len(reply.content) == (2 if include_audio else 1)
+    if include_audio:
+        assert isinstance(reply.content[1], AudioContent)
+        assert reply.content[1].mimeType == "audio/mpeg" and reply.content[1].data == encoded
+
+
+def test_mcp_token_saving_defaults(tmp_path, monkeypatch):
+    # 1. get_transcript omits per-cue segments by default and returns compact JSON
+    monkeypatch.setattr(
+        server,
+        "read_transcript",
+        lambda *args, **kwargs: TranscriptResult(
+            platform="youtube",
+            id="Ab1_CD2-ef3",
+            source="subtitles",
+            full_text="hello world",
+            segments=[TranscriptSegment(start_sec=0.0, end_sec=1.5, text="hello world")],
+        ),
+    )
+    compact = asyncio.run(mcp.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3"}))
+    assert compact.structuredContent["full_text"] == "hello world"
+    assert compact.structuredContent["segments"] == []
+    assert any("include_segments=true" in w for w in compact.structuredContent["warnings"])
+    assert "\n" not in compact.content[0].text and '": ' not in compact.content[0].text
+
+    verbose = asyncio.run(mcp.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3", "include_segments": True}))
+    assert len(verbose.structuredContent["segments"]) == 1
+
+    # 2. extract_keyframes defaults contact_sheet=True
+    seen_kf = {}
+
+    def fake_kf(*args, **kwargs):
+        seen_kf.update(kwargs)
+        return KeyframeResult(platform="local", source_type="local_file")
+
+    monkeypatch.setattr(server, "read_keyframes", fake_kf)
+    asyncio.run(mcp.call_tool("extract_keyframes", {"url_or_local_path": "clip.mp4", "include_images": False}))
+    assert seen_kf["contact_sheet"] is True
+
+    # 3. extract_audio defaults include_events=False and include_audio=False
+    seen_audio = {}
+
+    def fake_audio(*args, **kwargs):
+        seen_audio.update(kwargs)
+        return AudioResult(platform="local", source_type="local_file")
+
+    monkeypatch.setattr(server, "read_audio", fake_audio)
+    asyncio.run(mcp.call_tool("extract_audio", {"url_or_local_path": "clip.mp4"}))
+    assert seen_audio["include_events"] is False

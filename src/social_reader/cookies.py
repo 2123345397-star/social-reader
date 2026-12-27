@@ -10,11 +10,11 @@ from typing import NamedTuple, TypeVar
 from urllib.parse import urlsplit
 
 from .config import Settings
-from .schemas import ErrorInfo, KeyframeResult, Platform, ResolveResult, TranscriptResult
+from .schemas import AudioResult, ErrorInfo, KeyframeResult, Platform, ResolveResult, TranscriptResult
 from .url_guard import DOMAINS, HOST_LABEL, UrlGuardError, matches_domain
 
 LIMIT = 2 * 1024 * 1024
-Result = TypeVar("Result", ResolveResult, TranscriptResult, KeyframeResult)
+Result = TypeVar("Result", ResolveResult, TranscriptResult, KeyframeResult, AudioResult)
 
 
 class CookieConfigError(UrlGuardError):

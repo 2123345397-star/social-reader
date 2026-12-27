@@ -103,3 +103,40 @@ class KeyframeResult(BaseModel):
     auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
     warnings: list[str] = Field(default_factory=list)
     error: ErrorInfo | None = None
+
+
+class SyncEvent(BaseModel):
+    cut_sec: float
+    nearest_beat_sec: float | None = None
+    offset_sec: float | None = None
+    on_beat: bool = False
+
+
+class AudioAnalysis(BaseModel):
+    estimated_bpm: float | None = None
+    rms_db: float | None = None
+    peak_db: float | None = None
+    silent_ratio: float | None = None
+    beat_count: int = 0
+    scene_cut_count: int = 0
+    beat_timestamps_sec: list[float] = Field(default_factory=list)
+    scene_cut_timestamps_sec: list[float] = Field(default_factory=list)
+    av_sync_events: list[SyncEvent] = Field(default_factory=list)
+    av_sync_ratio: float | None = None
+    pacing_summary: str | None = None
+
+
+class AudioResult(BaseModel):
+    ok: bool = True
+    platform: KeyframePlatform = "unknown"
+    id: str | None = None
+    canonical_url: str | None = None
+    source_type: Literal["url", "local_file", "unknown"] = "unknown"
+    duration_sec: float | None = None
+    audio_path: str | None = None
+    mime_type: Literal["audio/mpeg"] = "audio/mpeg"
+    size_bytes: int | None = None
+    analysis: AudioAnalysis | None = None
+    auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
+    warnings: list[str] = Field(default_factory=list)
+    error: ErrorInfo | None = None
