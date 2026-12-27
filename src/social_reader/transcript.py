@@ -1,0 +1,188 @@
+import os
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+import httpx
+from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError, ExtractorError
+
+from .adapters import detect_platform, routed_url
+from .adapters._fields import number, text
+from .adapters._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, fill_transcript, read_tracks
+from .adapters._ytdlp import Extract, access_error, extract_info, options
+from .adapters.bilibili import VIDEO_ID as BILIBILI_ID
+from .adapters.bilibili import bilibili_target, fetch_bilibili_subtitles
+from .adapters.douyin import POST_ID, _canonical, _post_parts
+from .adapters.x import STATUS_PATH
+from .adapters.youtube import VIDEO_ID as YOUTUBE_ID
+from .adapters.youtube import TranscriptFetcher, canonical_youtube, fetch_youtube_subtitles, youtube_video_id
+from .config import Settings
+from .schemas import ErrorInfo, Platform, TranscriptResult, TranscriptSegment
+from .url_guard import DOMAINS, Resolver, UrlGuardError, resolve_redirects
+
+AudioDownloader = Callable[[str, Path, dict], Path]
+AsrTranscriber = Callable[[Path, Settings], tuple[Iterable[TranscriptSegment], str | None]]
+ID_HINT = "Provide a supported video link, a Bilibili BV/av ID, or a platform-prefixed ID such as yt:<id>."
+ASR_HINT = "Local ASR requires a separately installed faster-whisper backend."
+
+
+def _id_url(value: str) -> str:
+    if BILIBILI_ID.fullmatch(value):
+        return f"https://www.bilibili.com/video/{value}"
+    prefix, _, video_id = value.partition(":")
+    if prefix in {"yt", "youtube"} and YOUTUBE_ID.fullmatch(video_id):
+        return canonical_youtube(video_id)
+    if prefix == "bilibili" and BILIBILI_ID.fullmatch(video_id):
+        return f"https://www.bilibili.com/video/{video_id}"
+    if POST_ID.fullmatch(video_id):
+        if prefix == "douyin":
+            return _canonical("video", video_id)
+        if prefix == "x":
+            return f"https://x.com/i/status/{video_id}"
+    return value
+
+
+def _target(
+    url: str, platform: Platform, settings: Settings,
+    http_client: httpx.Client | None, resolver: Resolver | None,
+) -> tuple[str, str]:
+    if platform == "youtube":
+        video_id = youtube_video_id(url)
+        return video_id, canonical_youtube(video_id)
+    if platform == "bilibili":
+        return bilibili_target(url, settings=settings, http_client=http_client, resolver=resolver)
+    if platform == "douyin":
+        if urlsplit(url).hostname.removesuffix(".") == "v.douyin.com":
+            url = resolve_redirects(
+                url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
+                client=http_client, resolver=resolver, user_agent=settings.user_agent, domains=DOMAINS["douyin"],
+            )
+            if detect_platform(url) != platform:
+                raise UrlGuardError("unsupported_domain", "The short link did not lead to Douyin.")
+        if post := _post_parts(url):
+            kind, video_id = post
+            return video_id, _canonical(kind, video_id)
+    if platform == "x" and (match := STATUS_PATH.fullmatch(urlsplit(url).path)):
+        handle, video_id = match.group("handle", "id")
+        return video_id, f"https://x.com/{handle or 'i'}/status/{video_id}"
+    raise UrlGuardError("invalid_input", ID_HINT)
+
+
+def _download_audio(url: str, directory: Path, extract_options: dict) -> Path:
+    with YoutubeDL(extract_options | {
+        "skip_download": False, "format": "bestaudio", "outtmpl": str(directory / "audio.%(ext)s"),
+        "fixup": "never",
+    }) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if not info or not (audio := Path(ydl.prepare_filename(info))).is_file():
+            raise OSError("The audio download did not create a file.")
+        return audio
+
+
+def _load_transcriber() -> AsrTranscriber:
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    from faster_whisper import WhisperModel
+
+    def transcribe(audio: Path, settings: Settings) -> tuple[Iterable[TranscriptSegment], str | None]:
+        model = WhisperModel(settings.asr_model, device=settings.asr_device, compute_type=settings.asr_compute_type)
+        segments, info = model.transcribe(str(audio))
+        return (
+            (TranscriptSegment(start_sec=item.start, end_sec=item.end, text=item.text) for item in segments),
+            info.language,
+        )
+
+    return transcribe
+
+
+def get_transcript(
+    url_or_id: str, *, prefer_subtitles: bool = True, languages: list[str] | None = None,
+    allow_local_asr: bool = False, settings: Settings | None = None,
+    http_client: httpx.Client | None = None, resolver: Resolver | None = None,
+    transcript_fetcher: TranscriptFetcher | None = None, ytdlp_extract: Extract | None = None,
+    subtitle_downloader: SubtitleDownloader | None = None,
+    audio_downloader: AudioDownloader | None = None, asr_transcriber: AsrTranscriber | None = None,
+) -> TranscriptResult:
+    result = TranscriptResult(ok=False, platform="unknown")
+    try:
+        settings = settings or Settings.from_env()
+        url = routed_url(_id_url(url_or_id.strip()), settings=settings, http_client=http_client, resolver=resolver)
+        platform = result.platform = detect_platform(url)
+        video_id, canonical_url = _target(url, platform, settings, http_client, resolver)
+        result.id, result.canonical_url = video_id, canonical_url
+    except UrlGuardError as exc:
+        result.error = ErrorInfo(
+            code=exc.code, message=exc.message, hint=ID_HINT if exc.code == "invalid_input" else None,
+        )
+        return result
+    except (OSError, ValueError):
+        result.error = ErrorInfo(code="upstream_error", message="The social-reader settings could not be loaded.")
+        return result
+
+    if prefer_subtitles:
+        if platform == "youtube":
+            result = fetch_youtube_subtitles(
+                video_id, languages=languages, settings=settings, transcript_fetcher=transcript_fetcher,
+                ytdlp_extract=ytdlp_extract, subtitle_downloader=subtitle_downloader,
+                http_client=http_client, resolver=resolver,
+            )
+        elif platform == "bilibili":
+            result = fetch_bilibili_subtitles(
+                canonical_url, languages=languages, settings=settings, ytdlp_extract=ytdlp_extract,
+                subtitle_downloader=subtitle_downloader, http_client=http_client, resolver=resolver,
+            )
+        elif platform == "x":
+            try:
+                info = (ytdlp_extract or extract_info)(canonical_url, options(settings, platform) | {
+                    "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
+                })
+                result = read_tracks(
+                    result, info, DEFAULT_LANGUAGES if languages is None else languages,
+                    settings=settings, domains=("x.com", "twitter.com", "twimg.com"),
+                    headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
+                    downloader=subtitle_downloader,
+                )
+            except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+                result.error = access_error(exc, platform)
+        else:
+            result.warnings.append("The Douyin adapter does not expose public subtitle tracks.")
+        if result.ok or (result.error and result.error.code == "ssrf_blocked"):
+            return result
+        if result.error and result.error.code != "no_transcript":
+            result.warnings.append(result.error.message)
+
+    if not allow_local_asr:
+        result.error = ErrorInfo(
+            code="no_transcript",
+            message="No usable public subtitles were found." if prefer_subtitles else "Subtitles were skipped.",
+            hint=f"Set allow_local_asr=True to transcribe audio locally. {ASR_HINT}",
+        )
+        return result
+
+    try:
+        transcribe = asr_transcriber or _load_transcriber()
+    except ImportError:
+        result.error = ErrorInfo(
+            code="asr_unavailable", message="Local ASR dependency faster-whisper is not installed.", hint=ASR_HINT,
+        )
+        return result
+    try:
+        with TemporaryDirectory(prefix="social-reader-") as directory:
+            audio = (audio_downloader or _download_audio)(canonical_url, Path(directory), options(settings, platform))
+            try:
+                raw_segments, language = transcribe(audio, settings)
+                segments = [
+                    segment.model_copy(update={"text": caption}) for segment in raw_segments
+                    if number(segment.start_sec) is not None and (caption := text(segment.text))
+                ]
+            except (OSError, RuntimeError, ValueError):
+                result.error = ErrorInfo(code="upstream_error", message="Local speech recognition failed.")
+                return result
+    except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+        result.error = access_error(exc, platform)
+        return result
+    if not segments:
+        result.error = ErrorInfo(code="no_transcript", message="Local speech recognition found no speech.")
+        return result
+    return fill_transcript(result, language, segments, local=True)

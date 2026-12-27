@@ -33,6 +33,9 @@ class Settings:
     timeout_sec: float = 15.0
     max_redirects: int = 5
     user_agent: str = f"social-reader/{__version__}"
+    asr_model: str = "small"
+    asr_device: str = "auto"
+    asr_compute_type: str = "int8"
 
     def __post_init__(self) -> None:
         base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
@@ -70,4 +73,11 @@ class Settings:
             max_redirects = int(env.get("SOCIAL_READER_MAX_REDIRECTS", "5"))
         except ValueError:
             max_redirects = 5
-        return cls(env.get("DOUYIN_API_BASE_URL"), timeout, max_redirects)
+        return cls(
+            douyin_api_base_url=env.get("DOUYIN_API_BASE_URL"),
+            timeout_sec=timeout,
+            max_redirects=max_redirects,
+            asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "small",
+            asr_device=env.get("SOCIAL_READER_ASR_DEVICE") or "auto",
+            asr_compute_type=env.get("SOCIAL_READER_ASR_COMPUTE_TYPE") or "int8",
+        )

@@ -1,0 +1,168 @@
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from youtube_transcript_api import FetchedTranscript, FetchedTranscriptSnippet
+
+from social_reader import transcript
+from social_reader.config import Settings
+
+YOUTUBE_ID = "Ab1_CD2-ef3"
+BILIBILI_ID = "BV1xx411c7mD"
+SETTINGS = Settings(asr_model="test-model", asr_device="cpu", asr_compute_type="float32", timeout_sec=3)
+
+
+def unexpected(*args, **kwargs):
+    pytest.fail("This path should not perform a backend request")
+
+
+def test_subtitles_win_before_any_local_audio_request():
+    def fetch(video_id, languages):
+        assert video_id == YOUTUBE_ID and languages == ["fr", "en"]
+        return FetchedTranscript([FetchedTranscriptSnippet("Text", 0, 1)], video_id, "French", "fr", False)
+
+    result = transcript.get_transcript(
+        f"Watch https://youtu.be/{YOUTUBE_ID} today.", settings=SETTINGS,
+        languages=["fr", "en"], allow_local_asr=True, transcript_fetcher=fetch,
+        audio_downloader=unexpected, asr_transcriber=unexpected,
+    )
+    assert result.ok and result.source == "subtitles" and result.language == "fr"
+    assert result.full_text == "Text" and result.canonical_url.endswith(f"?v={YOUTUBE_ID}")
+
+
+@pytest.mark.parametrize(("value", "expected", "video_id", "canonical"), [
+    (BILIBILI_ID, "bilibili", BILIBILI_ID, f"https://www.bilibili.com/video/{BILIBILI_ID}"),
+    ("av123", "bilibili", "av123", "https://www.bilibili.com/video/av123"),
+    (f"bilibili:{BILIBILI_ID}", "bilibili", BILIBILI_ID, f"https://www.bilibili.com/video/{BILIBILI_ID}"),
+    (f"youtube:{YOUTUBE_ID}", "youtube", YOUTUBE_ID, f"https://www.youtube.com/watch?v={YOUTUBE_ID}"),
+    (f"yt:{YOUTUBE_ID}", "youtube", YOUTUBE_ID, f"https://www.youtube.com/watch?v={YOUTUBE_ID}"),
+    ("douyin:123", "douyin", "123", "https://www.douyin.com/video/123"),
+    ("x:123", "x", "123", "https://x.com/i/status/123"),
+])
+def test_unambiguous_ids_resolve_without_subtitle_lookup_when_disabled(value, expected, video_id, canonical):
+    result = transcript.get_transcript(
+        value, settings=SETTINGS, prefer_subtitles=False, transcript_fetcher=unexpected, ytdlp_extract=unexpected,
+    )
+    assert not result.ok and result.error.code == "no_transcript"
+    assert "allow_local_asr=True" in result.error.hint and result.source == "none"
+    assert (result.platform, result.id, result.canonical_url) == (expected, video_id, canonical)
+
+
+@pytest.mark.parametrize("value", ["123456", YOUTUBE_ID, "yt:short", "x:123/photo/1", "bilibili:BVabc"])
+def test_ambiguous_or_invalid_ids(value):
+    result = transcript.get_transcript(value, settings=SETTINGS, transcript_fetcher=unexpected, ytdlp_extract=unexpected)
+    assert not result.ok and result.error.code == "invalid_input"
+
+
+def test_missing_subtitles_return_clear_no_transcript_error():
+    result = transcript.get_transcript(
+        BILIBILI_ID, settings=SETTINGS, ytdlp_extract=lambda *_: {},
+        audio_downloader=unexpected, asr_transcriber=unexpected,
+    )
+    assert not result.ok and result.platform == "bilibili"
+    assert result.error.code == "no_transcript" and result.segments == []
+
+
+def test_x_reads_an_available_inline_subtitle():
+    def extract(url, options):
+        assert url == "https://x.com/example/status/123"
+        return {"subtitles": {"en": [{"ext": "vtt", "data": "WEBVTT\n\n00:01.000 --> 00:02.000\nCaption"}]}}
+
+    result = transcript.get_transcript(
+        "https://twitter.com/example/status/123/video/1", settings=SETTINGS, ytdlp_extract=extract,
+    )
+    assert result.ok and result.full_text == "Caption" and result.platform == "x"
+
+
+def test_douyin_reports_subtitle_availability():
+    result = transcript.get_transcript("douyin:123", settings=SETTINGS, ytdlp_extract=unexpected)
+    assert not result.ok and result.error.code == "no_transcript"
+    assert "Douyin" in result.warnings[0]
+
+
+def test_missing_faster_whisper_is_reported_before_download(monkeypatch):
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+    monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
+    result = transcript.get_transcript(
+        f"yt:{YOUTUBE_ID}", settings=SETTINGS, prefer_subtitles=False,
+        allow_local_asr=True, audio_downloader=unexpected,
+    )
+    assert not result.ok and result.error.code == "asr_unavailable"
+    assert "faster-whisper" in result.error.hint
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_local_asr_with_injected_hooks_cleans_up_audio(fails):
+    written = []
+
+    def download(url, directory, options):
+        assert url == f"https://www.bilibili.com/video/{BILIBILI_ID}?p=2"
+        assert options["http_headers"]["Referer"] == "https://www.bilibili.com/"
+        assert options["socket_timeout"] == 3 and options["noplaylist"]
+        audio = directory / "audio.webm"
+        audio.write_bytes(b"test audio")
+        written.append(audio)
+        return audio
+
+    def transcribe(audio, settings):
+        assert audio == written[0] and audio.read_bytes() == b"test audio"
+        assert settings is SETTINGS
+
+        def segments():
+            assert audio.exists()
+            if fails:
+                raise RuntimeError("model failed")
+            yield transcript.TranscriptSegment(start_sec=0, end_sec=2.3, text=" First sentence. ")
+            yield transcript.TranscriptSegment(start_sec=2.3, end_sec=3, text="Second sentence.")
+
+        return segments(), "en"
+
+    result = transcript.get_transcript(
+        f"https://www.bilibili.com/video/{BILIBILI_ID}?p=2", settings=SETTINGS, ytdlp_extract=lambda *_: {},
+        allow_local_asr=True, audio_downloader=download, asr_transcriber=transcribe,
+    )
+    assert not written[0].exists() and not written[0].parent.exists()
+    if fails:
+        assert not result.ok and result.error.code == "upstream_error"
+    else:
+        assert result.ok and result.source == "local_asr" and result.language == "en"
+        assert result.full_text == "First sentence. Second sentence." and len(result.segments) == 2
+
+
+def test_default_audio_downloader_and_whisper_wiring_use_no_browser_cookies(monkeypatch):
+    class FakeYDL:
+        def __init__(self, options):
+            assert options["format"] == "bestaudio" and options["skip_download"] is False
+            assert options["noplaylist"] and "cookiesfrombrowser" not in options
+            self.audio = Path(options["outtmpl"].replace("%(ext)s", "webm"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def extract_info(self, url, *, download):
+            assert url == f"https://www.youtube.com/watch?v={YOUTUBE_ID}" and download
+            self.audio.write_bytes(b"audio")
+            return {"id": YOUTUBE_ID}
+
+        def prepare_filename(self, info):
+            return str(self.audio)
+
+    class FakeWhisperModel:
+        def __init__(self, model, *, device, compute_type):
+            assert (model, device, compute_type) == ("test-model", "cpu", "float32")
+
+        def transcribe(self, audio):
+            assert Path(audio).is_file()
+            return iter([SimpleNamespace(start=0, end=1, text="Recognized")]), SimpleNamespace(language="en")
+
+    monkeypatch.setattr(transcript, "YoutubeDL", FakeYDL)
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeWhisperModel))
+    monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
+    result = transcript.get_transcript(
+        f"yt:{YOUTUBE_ID}", settings=SETTINGS, prefer_subtitles=False, allow_local_asr=True,
+    )
+    assert result.ok and result.full_text == "Recognized"

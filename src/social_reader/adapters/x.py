@@ -13,7 +13,8 @@ from ._fields import epoch_utc, hashtags, http_url, identifier, integer, items, 
 
 API = "https://api.fxtwitter.com"
 STATUS_PATH = re.compile(
-    r"/(?:(?P<handle>[A-Za-z0-9_]{1,30})/status(?:es)?/|i/web/status/)(?P<id>[0-9]+)/?"
+    r"/(?:(?P<handle>[A-Za-z0-9_]{1,30})/status(?:es)?/|i/web/status/)"
+    r"(?P<id>[0-9]+)(?:/(?:photo|video)/[0-9]+)?/?"
 )
 HANDLE = re.compile(r"[A-Za-z0-9_]{1,30}")
 FetchJSON = Callable[[str, float], tuple[int, dict | None]]

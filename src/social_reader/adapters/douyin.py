@@ -1,5 +1,6 @@
 import json
 import re
+from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -27,7 +28,7 @@ MOBILE_USER_AGENT = (
 )
 API_HINT = (
     "Set DOUYIN_API_BASE_URL to a trusted self-hosted Evil0ctal/Douyin_TikTok_Download_API "
-    "(Apache-2.0) deployment that exposes /api/hybrid/video_data."
+    "(Apache-2.0) deployment with public access to /api/v1/douyin/video or /api/hybrid/video_data."
 )
 MOBILE_HINT = f"{API_HINT} Optional BYO Cookie support is planned for Phase 3."
 MOBILE_WARNING = "Used the Douyin mobile share page. DOUYIN_API_BASE_URL can provide fuller metadata."
@@ -145,26 +146,58 @@ def _mobile_post(html: str) -> dict:
 
 
 def _api_post(
-    target: str, settings: Settings, http_client: httpx.Client | None
+    target: str, post_id: str, settings: Settings, http_client: httpx.Client | None
 ) -> tuple[int, dict]:
     # The base address is trusted operator configuration. Redirects stay disabled
     # so the one configured endpoint cannot send the request somewhere else.
-    endpoint = f"{settings.douyin_api_base_url}/api/hybrid/video_data"
     options = {
-        "params": {"url": target, "minimal": "false"},
         "headers": {"User-Agent": settings.user_agent},
         "follow_redirects": False,
         "timeout": settings.timeout_sec,
     }
-    if http_client is None:
-        with httpx.Client(trust_env=False) as client:
-            response = client.get(endpoint, **options)
-    else:
-        response = http_client.get(endpoint, **options)
-    if response.status_code != 200:
-        return response.status_code, {}
-    payload = record(response.json())
-    return integer(payload.get("code")) or 200, record(payload.get("data"))
+    base = settings.douyin_api_base_url
+
+    def fetch(client: httpx.Client) -> tuple[int, dict]:
+        deadline = monotonic() + settings.timeout_sec
+        response = client.get(
+            f"{base}/api/v1/douyin/video",
+            params={"aweme_id": post_id, "include_raw": "true", "wait": min(10, settings.timeout_sec / 2)},
+            **options,
+        )
+        if response.status_code in {404, 405}:
+            response = client.get(
+                f"{base}/api/hybrid/video_data", params={"url": target, "minimal": "false"}, **options,
+            )
+        if response.status_code == 202:
+            task = record(response.json())
+            task_id = text(task.get("task_id"))
+            if not task_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
+                return 202, {}
+            while (remaining := deadline - monotonic()) > 0:
+                response = client.get(f"{base}/api/v1/tasks/{task_id}", **(options | {"timeout": remaining}))
+                if response.status_code != 200:
+                    return response.status_code, {}
+                task = record(record(response.json()).get("data"))
+                if task.get("state") == "done":
+                    return 200, unpack(record(task.get("data")))
+                if task.get("state") not in {"queued", "running"}:
+                    code = record(task.get("error")).get("code")
+                    return {"NOT_FOUND": 404, "RATE_LIMITED": 429, "LOGIN_REQUIRED": 403}.get(code, 502), {}
+                sleep(min(0.25, max(0, deadline - monotonic())))
+            return 202, {}
+        if response.status_code != 200:
+            return response.status_code, {}
+        payload = record(response.json())
+        return integer(payload.get("code")) or 200, unpack(record(payload.get("data")))
+
+    def unpack(data: dict) -> dict:
+        raw = record(data.get("raw"))
+        return record(data.get("aweme_detail")) or record(raw.get("aweme_detail")) or raw or data
+
+    if http_client is not None:
+        return fetch(http_client)
+    with httpx.Client(trust_env=False) as client:
+        return fetch(client)
 
 
 def _mobile_page(
@@ -221,7 +254,7 @@ def resolve_douyin(
         canonical_url = _canonical(kind, post_id)
 
         if settings.douyin_api_base_url:
-            status, post = _api_post(canonical_url, settings, http_client)
+            status, post = _api_post(canonical_url, post_id, settings, http_client)
             if status == 404:
                 return error("not_found", "The configured Douyin API could not find the post or endpoint.")
             if status in {401, 403}:

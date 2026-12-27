@@ -1,12 +1,15 @@
 import asyncio
 import os
+from shutil import which
 
 import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from social_reader import adapters
+from social_reader import adapters, server
 from social_reader.config import Settings
-from social_reader.schemas import ResolveResult
+from social_reader.schemas import ResolveResult, TranscriptResult
 from social_reader.server import mcp, resolve_link
 from social_reader.url_guard import UrlGuardError
 
@@ -24,10 +27,16 @@ def test_tool_invocation_and_registration(monkeypatch):
 
     monkeypatch.setattr(adapters, "resolve_x", mock_x)
 
+    def mock_transcript(url_or_id, *, prefer_subtitles, languages, allow_local_asr):
+        assert (url_or_id, prefer_subtitles, languages, allow_local_asr) == ("yt:Ab1_CD2-ef3", True, ["en"], False)
+        return TranscriptResult(platform="youtube", id="Ab1_CD2-ef3", source="subtitles", full_text="A caption")
+
+    monkeypatch.setattr(server, "read_transcript", mock_transcript)
+
     async def run_session():
         async with create_connected_server_and_client_session(mcp) as client:
             tools = await client.list_tools()
-            assert [tool.name for tool in tools.tools] == ["resolve_link"]
+            assert {tool.name for tool in tools.tools} == {"resolve_link", "get_transcript"}
             response = await client.call_tool(
                 "resolve_link", {"url_or_text": "Read https://x.com/a/status/123.", "include_thread": True}
             )
@@ -36,6 +45,25 @@ def test_tool_invocation_and_registration(monkeypatch):
             assert set(result) == SCHEMA_KEYS
             assert result["ok"] is True and result["text_content"] == "A post"
             assert result["error"] is None
+            response = await client.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3", "languages": ["en"]})
+            assert not response.isError
+            assert response.structuredContent["full_text"] == "A caption"
+
+    asyncio.run(run_session())
+
+
+def test_stdio_tool_registration():
+    command = which("social-reader-mcp")
+    assert command
+
+    async def run_session():
+        async with stdio_client(StdioServerParameters(command=command)) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                assert {tool.name for tool in (await client.list_tools()).tools} == {"resolve_link", "get_transcript"}
+                response = await client.call_tool("get_transcript", {"url_or_id": "12345"})
+                assert not response.isError
+                assert response.structuredContent["error"]["code"] == "invalid_input"
 
     asyncio.run(run_session())
 
@@ -43,17 +71,24 @@ def test_tool_invocation_and_registration(monkeypatch):
 @pytest.mark.parametrize(
     ("link", "platform"),
     [
-        ("https://www.bilibili.com/video/BVtest", "bilibili"),
+        ("https://www.bilibili.com/video/BV1xx411c7mD", "bilibili"),
         ("https://b23.tv/abc", "bilibili"),
-        ("https://www.youtube.com/watch?v=abc", "youtube"),
-        ("https://youtu.be/xyz", "youtube"),
+        ("https://www.youtube.com/watch?v=Ab1_CD2-ef3", "youtube"),
+        ("https://youtu.be/Ab1_CD2-ef3", "youtube"),
+        ("https://www.douyin.com/video/123", "douyin"),
+        ("https://x.com/i/status/123", "x"),
     ],
 )
-def test_unimplemented_platforms_return_schema_offline(link, platform):
+def test_platform_routes_return_schema_offline(link, platform, monkeypatch):
+    def mock_adapter(url, **options):
+        assert url == link
+        return ResolveResult(platform=platform, canonical_url=url)
+
+    monkeypatch.setattr(adapters, f"resolve_{platform}", mock_adapter)
     result = resolve_link(link)
     assert set(result) == SCHEMA_KEYS
-    assert not result["ok"] and result["platform"] == platform
-    assert result["canonical_url"] == link and result["error"]["code"] == "not_implemented_phase"
+    assert result["ok"] and result["platform"] == platform
+    assert result["canonical_url"] == link and result["error"] is None
 
 
 def test_t_co_dispatch_uses_final_platform(monkeypatch):
@@ -64,7 +99,7 @@ def test_t_co_dispatch_uses_final_platform(monkeypatch):
 
     monkeypatch.setattr(adapters, "resolve_redirects", redirect)
     result = adapters.resolve_link("https://t.co/abc", settings=Settings(max_redirects=2))
-    assert result.platform == "youtube" and result.error.code == "not_implemented_phase"
+    assert result.platform == "youtube" and result.error.code == "invalid_input"
 
 
 def test_t_co_guard_error_is_structured(monkeypatch):
@@ -81,6 +116,9 @@ def test_env_defaults_and_process_precedence(monkeypatch):
     monkeypatch.setenv("SOCIAL_READER_TIMEOUT", "-1")
     monkeypatch.delenv("DOUYIN_API_BASE_URL", raising=False)
     monkeypatch.delenv("SOCIAL_READER_MAX_REDIRECTS", raising=False)
+    monkeypatch.setenv("SOCIAL_READER_ASR_MODEL", "medium")
+    monkeypatch.delenv("SOCIAL_READER_ASR_DEVICE", raising=False)
+    monkeypatch.delenv("SOCIAL_READER_ASR_COMPUTE_TYPE", raising=False)
 
     def read_env_file(path, *, encoding):
         assert path.name == ".env"
@@ -88,6 +126,7 @@ def test_env_defaults_and_process_precedence(monkeypatch):
         return (
             '# local options\nDOUYIN_API_BASE_URL="http://127.0.0.1:8000/"\n'
             "SOCIAL_READER_TIMEOUT=30\nSOCIAL_READER_MAX_REDIRECTS=99\n"
+            "SOCIAL_READER_ASR_MODEL=small\nSOCIAL_READER_ASR_DEVICE=cpu\n"
         )
 
     monkeypatch.setattr("social_reader.config.Path.read_text", read_env_file)
@@ -95,6 +134,7 @@ def test_env_defaults_and_process_precedence(monkeypatch):
     assert settings.douyin_api_base_url == "http://127.0.0.1:8000"
     assert 0 < settings.timeout_sec < 1 and settings.max_redirects == 10
     assert os.environ["SOCIAL_READER_TIMEOUT"] == "-1"
+    assert (settings.asr_model, settings.asr_device, settings.asr_compute_type) == ("medium", "cpu", "int8")
 
 
 @pytest.mark.parametrize("base_url", ["file:///etc", "https://", "https://u:p@example.com", "http://localhost?x=y"])

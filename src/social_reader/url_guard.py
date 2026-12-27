@@ -74,7 +74,10 @@ def _public_addresses(host: str, resolver: Resolver | None) -> list[str]:
     return addresses
 
 
-def validate_url(url: str, *, resolve_dns: bool = True, resolver: Resolver | None = None) -> str:
+def validate_url(
+    url: str, *, resolve_dns: bool = True, resolver: Resolver | None = None,
+    domains: tuple[str, ...] | None = None,
+) -> str:
     if any(char.isspace() or ord(char) < 32 or char in "\\\x7f" for char in url):
         raise UrlGuardError("invalid_input", "The URL contains invalid characters.")
     try:
@@ -96,7 +99,8 @@ def validate_url(url: str, *, resolve_dns: bool = True, resolver: Resolver | Non
         raise UrlGuardError("ssrf_blocked", "Literal IP addresses are blocked.")
     if len(host) > 253 or not all(HOST_LABEL.fullmatch(label) for label in host.split(".")):
         raise UrlGuardError("invalid_input", "The URL hostname is malformed.")
-    if not any(matches_domain(host, domain) for domains in DOMAINS.values() for domain in domains):
+    allowed_domains = domains if domains is not None else tuple(domain for group in DOMAINS.values() for domain in group)
+    if not any(matches_domain(host, domain) for domain in allowed_domains):
         raise UrlGuardError("unsupported_domain", "The link host is outside the supported domains.")
     if port not in (None, 443 if parts.scheme == "https" else 80):
         raise UrlGuardError("ssrf_blocked", "Only the standard HTTP and HTTPS ports are allowed.")
@@ -114,8 +118,9 @@ def guarded_stream(
     client: httpx.Client | None = None,
     resolver: Resolver | None = None,
     headers: dict[str, str] | None = None,
+    domains: tuple[str, ...] | None = None,
 ) -> Iterator[httpx.Response]:
-    validate_url(url, resolve_dns=False)
+    validate_url(url, resolve_dns=False, domains=domains)
     host = (urlsplit(url).hostname or "").removesuffix(".")
     addresses = _public_addresses(host, resolver)
     if client is not None:
@@ -150,13 +155,14 @@ def resolve_redirects(
     client: httpx.Client | None = None,
     resolver: Resolver | None = None,
     user_agent: str | None = None,
+    domains: tuple[str, ...] | None = None,
 ) -> str:
     headers = {"User-Agent": user_agent} if user_agent else None
     for hop in range(max_redirects + 1):
         try:
             for method in ("HEAD", "GET"):
                 with guarded_stream(
-                    method, url, timeout=timeout, client=client, resolver=resolver, headers=headers
+                    method, url, timeout=timeout, client=client, resolver=resolver, headers=headers, domains=domains,
                 ) as response:
                     status = response.status_code
                     location = response.headers.get("Location")

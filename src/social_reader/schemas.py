@@ -13,6 +13,8 @@ ErrorCode = Literal[
     "rate_limited",
     "upstream_error",
     "not_implemented_phase",
+    "no_transcript",
+    "asr_unavailable",
 ]
 
 
@@ -50,6 +52,26 @@ class ResolveResult(BaseModel):
     tags: list[str] = Field(default_factory=list)
     public_metrics: dict[str, int] = Field(default_factory=dict)
     media_urls: list[MediaItem] = Field(default_factory=list)
+    auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
+    warnings: list[str] = Field(default_factory=list)
+    error: ErrorInfo | None = None
+
+
+class TranscriptSegment(BaseModel):
+    start_sec: float
+    end_sec: float | None = None
+    text: str
+
+
+class TranscriptResult(BaseModel):
+    ok: bool = True
+    platform: Platform
+    id: str | None = None
+    canonical_url: str | None = None
+    source: Literal["subtitles", "local_asr", "none"] = "none"
+    language: str | None = None
+    full_text: str = ""
+    segments: list[TranscriptSegment] = Field(default_factory=list)
     auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
     warnings: list[str] = Field(default_factory=list)
     error: ErrorInfo | None = None

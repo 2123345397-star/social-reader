@@ -37,6 +37,50 @@ def video_post():
     }
 
 
+@pytest.mark.parametrize("key", [None, "aweme_detail", "raw"])
+def test_v52_video_endpoint_normalizes_data(key, video_post):
+    def respond(request):
+        assert request.method == "GET"
+        assert request.url.path == "/api/v1/douyin/video"
+        assert set(request.url.params) == {"aweme_id", "include_raw", "wait"}
+        assert request.url.params["aweme_id"] == POST_ID
+        return httpx.Response(200, json={"success": True, "data": {key: video_post} if key else video_post})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = resolve_douyin(VIDEO, settings=API, http_client=client)
+    assert result.ok and result.id == POST_ID and result.text_content == video_post["desc"]
+
+
+def test_v52_pending_task_is_polled(video_post):
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        if request.url.path == "/api/v1/douyin/video":
+            return httpx.Response(202, json={"task_id": "test_123", "state": "queued"})
+        return httpx.Response(200, json={"data": {"state": "done", "data": {"raw": video_post}}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = resolve_douyin(VIDEO, settings=API, http_client=client)
+    assert result.ok and result.text_content == video_post["desc"]
+    assert paths == ["/api/v1/douyin/video", "/api/v1/tasks/test_123"]
+
+
+def test_v52_method_not_allowed_falls_back_once(video_post):
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        if request.url.path == "/api/v1/douyin/video":
+            return httpx.Response(405)
+        assert dict(request.url.params) == {"url": VIDEO, "minimal": "false"}
+        return httpx.Response(200, json={"code": 200, "data": video_post})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert resolve_douyin(VIDEO, settings=API, http_client=client).ok
+    assert paths == ["/api/v1/douyin/video", "/api/hybrid/video_data"]
+
+
 def test_short_link_resolves_before_using_local_api(video_post):
     requests = []
 
@@ -46,6 +90,10 @@ def test_short_link_resolves_before_using_local_api(video_post):
             return httpx.Response(302, headers={"Location": f"https://www.iesdouyin.com/share/video/{POST_ID}/"})
         if request.url.host == "www.iesdouyin.com":
             return httpx.Response(200)
+        if request.url.path == "/api/v1/douyin/video":
+            assert request.url.params["aweme_id"] == POST_ID
+            assert request.url.params["include_raw"] == "true"
+            return httpx.Response(404)
         assert dict(request.url.params) == {"url": VIDEO, "minimal": "false"}
         return httpx.Response(200, json={"code": 200, "data": video_post})
 
@@ -57,6 +105,7 @@ def test_short_link_resolves_before_using_local_api(video_post):
     assert requests == [
         ("HEAD", "v.douyin.com", "/abc/"),
         ("HEAD", "www.iesdouyin.com", f"/share/video/{POST_ID}/"),
+        ("GET", "127.0.0.1", "/api/v1/douyin/video"),
         ("GET", "127.0.0.1", "/api/hybrid/video_data"),
     ]
     assert result.ok
@@ -84,6 +133,9 @@ def test_short_link_resolves_before_using_local_api(video_post):
 )
 def test_direct_url_and_modal_id_pass_only_canonical_post_to_api(link, video_post):
     def respond(request):
+        if request.url.path == "/api/v1/douyin/video":
+            assert request.url.params["aweme_id"] == POST_ID
+            return httpx.Response(404)
         assert request.url.params["url"] == VIDEO
         return httpx.Response(200, json={"data": video_post})
 
@@ -98,6 +150,8 @@ def test_direct_url_and_modal_id_pass_only_canonical_post_to_api(link, video_pos
 )
 def test_image_note_normalization(link):
     def respond(request):
+        if request.url.path == "/api/v1/douyin/video":
+            return httpx.Response(404)
         assert request.url.params["url"] == NOTE
         return httpx.Response(200, json={"data": {
             "desc": "图文笔记",

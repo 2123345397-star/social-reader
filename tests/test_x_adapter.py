@@ -26,13 +26,18 @@ def tweet():
     }
 
 
-def test_standard_tweet(tweet):
+@pytest.mark.parametrize("url", [
+    "https://mobile.twitter.com/reader/statuses/123",
+    "https://x.com/reader/status/123/photo/1",
+    "https://twitter.com/reader/status/123/video/1",
+])
+def test_standard_tweet(tweet, url):
     def fetch(url, timeout):
         assert url == "https://api.fxtwitter.com/reader/status/123"
         assert timeout == 15.0
         return 200, {"code": 200, "tweet": tweet}
 
-    result = resolve_x("https://mobile.twitter.com/reader/statuses/123", settings=SETTINGS, fetch_json=fetch)
+    result = resolve_x(url, settings=SETTINGS, fetch_json=fetch)
     assert result.ok
     assert result.canonical_url == "https://x.com/reader/status/123"
     assert result.id == "123"
@@ -53,7 +58,10 @@ def test_handle_free_urls(path, tweet):
     assert resolve_x(f"https://fixupx.com{path}", settings=SETTINGS, fetch_json=fetch).ok
 
 
-@pytest.mark.parametrize("path", ["/bad%2Fhandle/status/123", "/reader/status/１２３", "/reader/status/123/extra"])
+@pytest.mark.parametrize("path", [
+    "/bad%2Fhandle/status/123", "/reader/status/１２３", "/reader/status/123/extra",
+    "/reader/status/123/photo/a", "/reader/status/123/video/１", "/reader/status/123/video/1/extra",
+])
 def test_path_injection_is_rejected(path):
     def fetch(url, timeout):
         pytest.fail("Invalid post path prompted an upstream request")

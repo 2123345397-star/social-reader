@@ -1,14 +1,13 @@
 # social-reader
 
-An MIT-licensed MCP server and agent skill for reading public social posts from a link or pasted share text. It returns post metadata and media URLs over stdio without starting a desktop browser.
+An MIT-licensed MCP server and agent skill for reading public posts and video transcripts from a link or pasted share text. It runs over stdio without starting a desktop browser.
 
-把抖音或 X / Twitter 的链接、分享口令交给 AI 助手，即可读取公开帖文、作者与媒体链接，无需打开桌面浏览器。
+支持抖音、X / Twitter、YouTube 和哔哩哔哩公开链接。
 
-| Phase | Platforms and tools |
+| Tool | What it reads |
 | --- | --- |
-| 1 | X/Twitter and Douyin through `resolve_link` |
-| 2 (planned) | YouTube, Bilibili, and `get_transcript` |
-| 3 (planned) | `extract_keyframes` and optional bring-your-own-cookie support |
+| `resolve_link` | Public metadata, metrics, and media URLs for X/Twitter, Douyin, YouTube, and Bilibili |
+| `get_transcript` | Timed subtitles when available, with optional local speech recognition |
 
 ## Windows startup / 启动
 
@@ -45,19 +44,27 @@ command = "uv"
 args = ["--directory", "D:/111daima/touxi", "run", "social-reader-mcp"]
 ```
 
-Install [SKILL.md](SKILL.md) as the `social-reader` skill in your client to teach it when to call the tool.
+Install [SKILL.md](SKILL.md) as the `social-reader` skill in your client to teach it when to call the tools.
+
+## Transcripts
+
+Pass a video URL, pasted share text, a Bilibili `BV…` or `av…` ID, or a prefixed ID such as `yt:Ab1_CD2-ef3`. Use `languages` to order subtitle language preferences. The result includes the selected language, full text, and start and end times for each segment when available.
+
+YouTube first uses `youtube-transcript-api` and falls back to yt-dlp subtitle metadata. YouTube often blocks datacenter IPs. A residential connection may work more reliably. Bilibili uses a platform Referer for requests and may limit public playback to about 480p. X subtitles depend on the media tracks exposed upstream. Douyin subtitle tracks are currently unavailable through the adapter.
+
+Set `allow_local_asr=true` to use an installed faster-whisper backend when subtitles are unavailable. Set `prefer_subtitles=false` to start with local ASR. The server downloads an available audio-only stream into a temporary directory and removes it after transcription. `SOCIAL_READER_ASR_MODEL`, `SOCIAL_READER_ASR_DEVICE`, and `SOCIAL_READER_ASR_COMPUTE_TYPE` default to `small`, `auto`, and `int8`. The base install returns `asr_unavailable` if the backend is missing. This project omits a packaged ASR extra because standard PyAV wheels used by faster-whisper contain GPL-enabled FFmpeg. [PyAV wheel build options](https://github.com/PyAV-Org/PyAV/blob/v19.1.0/scripts/build-deps)
 
 ## Douyin configuration / 抖音配置
 
 By default, the adapter reads Douyin's public mobile share page. Login walls, rate limits, and empty pages can yield a structured error. For fuller metadata, optionally copy `.env.example` to `.env` and set `DOUYIN_API_BASE_URL=http://127.0.0.1:8000` to a trusted self-hosted service. The process environment takes precedence over `.env`. `SOCIAL_READER_TIMEOUT` sets the per-request timeout in seconds and `SOCIAL_READER_MAX_REDIRECTS` sets the redirect limit.
 
-The configured service must expose the legacy `GET /api/hybrid/video_data?url=…&minimal=false` contract from the Apache-2.0 Evil0ctal project. Stock v5.2+ uses the separate `/api/v1/douyin/video` contract. A v5.2+ deployment needs a compatibility endpoint for Phase 1. [Evil0ctal license](https://github.com/Evil0ctal/Douyin_TikTok_Download_API/blob/main/LICENSE) · [v5 REST API guide](https://github.com/Evil0ctal/Douyin_TikTok_Download_API/blob/main/documents/en/11-api.md)
+The adapter first calls `GET /api/v1/douyin/video` with the post ID on Evil0ctal v5.2+. If the route returns HTTP 404 or 405, the adapter retries once with `GET /api/hybrid/video_data?url=…&minimal=false`. Enable public access to the post-detail endpoint on the trusted instance. [v5.2 REST API guide](https://github.com/Evil0ctal/Douyin_TikTok_Download_API/blob/v5.2.0/documents/en/11-api.md)
 
 ## Compliance & Safety Boundary
 
 Use this project for personal study, reading, and organizing material you are authorized to access. Respect platform rules and privacy. Bulk privacy scraping and commercial redistribution of watermark-stripped material are outside this scope. The server has zero telemetry and ships with no accounts, credentials, or cookies.
 
-User-provided links must match the platform domain allowlist and use standard HTTP(S) ports. Public requests to share pages and short-link hops validate every DNS answer and connect to a checked public IP. Redirects are followed manually. The operator-configured Douyin API may be local, receives only a canonical Douyin post URL, and is called with redirects disabled.
+User-provided links must match the platform domain allowlist and use standard HTTP(S) ports. Public requests to share pages, short-link hops, and Bilibili subtitle URLs validate every DNS answer and connect to a checked public IP. Bilibili subtitle responses are limited to 4 MB. The operator-configured Douyin API may be local and receives a numeric post ID or canonical Douyin post URL with redirects disabled.
 
 The project is MIT-licensed. Its dependency lock contains no GPL or AGPL packages. The required HTTPX stack includes the MPL-2.0 CA bundle `certifi`. [certifi license](https://github.com/certifi/python-certifi/blob/master/LICENSE)
 
