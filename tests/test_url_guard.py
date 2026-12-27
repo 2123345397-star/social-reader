@@ -201,3 +201,28 @@ def test_fake_ip_is_blocked_by_default_with_hint_and_opt_in_still_blocks_private
             )
         assert private_err.value.code == "ssrf_blocked"
         assert "SOCIAL_READER_ALLOW_FAKE_IP" not in private_err.value.message
+
+
+def test_cdn_https_high_port_is_only_allowed_for_media_downloads(tmp_path):
+    with pytest.raises(UrlGuardError) as user_err:
+        validate_url("https://www.douyin.com:20443/video/123", resolver=public_dns)
+    assert user_err.value.code == "ssrf_blocked"
+
+    seen = []
+
+    def respond(request):
+        seen.append((request.url.host, request.url.port, request.headers["Host"], request.extensions["sni_hostname"]))
+        return httpx.Response(200, content=b"mp4")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        out = url_guard.guarded_public_media_download(
+            "https://edge.jspcdn.cn:20443/clip.mp4",
+            tmp_path / "clip.mp4",
+            timeout=5,
+            max_redirects=2,
+            headers={"User-Agent": "test"},
+            resolver=public_dns,
+            client=client,
+        )
+    assert out.read_bytes() == b"mp4"
+    assert seen == [("93.184.216.34", 20443, "edge.jspcdn.cn:20443", "edge.jspcdn.cn")]

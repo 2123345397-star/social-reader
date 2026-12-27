@@ -101,6 +101,7 @@ def _public_addresses(host: str, resolver: Resolver | None, *, allow_fake_ip: bo
 def validate_url(
     url: str, *, resolve_dns: bool = True, resolver: Resolver | None = None,
     domains: tuple[str, ...] | None = None, allow_fake_ip: bool = False,
+    allow_https_cdn_ports: bool = False,
 ) -> str:
     if any(char.isspace() or ord(char) < 32 or char in "\\\x7f" for char in url):
         raise UrlGuardError("invalid_input", "The URL contains invalid characters.")
@@ -126,7 +127,11 @@ def validate_url(
     allowed_domains = domains if domains is not None else tuple(domain for group in DOMAINS.values() for domain in group)
     if not any(matches_domain(host, domain) for domain in allowed_domains):
         raise UrlGuardError("unsupported_domain", "The link host is outside the supported domains.")
-    if port not in (None, 443 if parts.scheme == "https" else 80):
+    default_port = 443 if parts.scheme == "https" else 80
+    allowed_port = port in (None, default_port) or (
+        allow_https_cdn_ports and parts.scheme == "https" and port is not None and 1024 <= port <= 65535 and port % 1000 == 443
+    )
+    if not allowed_port:
         raise UrlGuardError("ssrf_blocked", "Only the standard HTTP and HTTPS ports are allowed.")
     if resolve_dns:
         _public_addresses(host, resolver, allow_fake_ip=allow_fake_ip)
@@ -145,9 +150,12 @@ def guarded_stream(
     domains: tuple[str, ...] | None = None,
     pin_client: bool = False,
     allow_fake_ip: bool = False,
+    allow_https_cdn_ports: bool = False,
 ) -> Iterator[httpx.Response]:
-    validate_url(url, resolve_dns=False, domains=domains)
-    host = (urlsplit(url).hostname or "").removesuffix(".")
+    validate_url(url, resolve_dns=False, domains=domains, allow_https_cdn_ports=allow_https_cdn_ports)
+    parts = urlsplit(url)
+    host = (parts.hostname or "").removesuffix(".")
+    port = parts.port
     addresses = _public_addresses(host, resolver, allow_fake_ip=allow_fake_ip)
     if client is not None and not pin_client:
         # A caller-supplied client owns its transport, including test transports.
@@ -160,7 +168,9 @@ def guarded_stream(
     # Connect to the checked address without a second lookup. Keep Host and TLS SNI.
     address = min(addresses, key=lambda value: ":" in value)
     pinned_url = httpx.URL(url).copy_with(host=address)
-    request_headers = {**(headers or {}), "Host": host}
+    default_port = 443 if parts.scheme == "https" else 80
+    host_header = f"{host}:{port}" if port and port != default_port else host
+    request_headers = {**(headers or {}), "Host": host_header}
     request = httpx.Request(method, pinned_url, headers=request_headers,
                             extensions={"sni_hostname": host, "timeout": httpx.Timeout(timeout).as_dict()})
     with (nullcontext(client) if client is not None else httpx.Client(trust_env=False)) as direct_client:
@@ -220,7 +230,7 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
             # Only the platform page is allowlisted. CDN hosts still pass all public URL and DNS checks.
             host = (urlsplit(url).hostname or "").removesuffix(".")
             with guarded_stream("GET", url, domains=(host,), timeout=timeout, resolver=resolver, client=client,
-                                pin_client=True, allow_fake_ip=allow_fake_ip,
+                                pin_client=True, allow_fake_ip=allow_fake_ip, allow_https_cdn_ports=True,
                                 headers={**media_headers, "Accept-Encoding": "identity"}) as response:
                 if response.status_code in REDIRECT_STATUSES:
                     if hop == max_redirects:
