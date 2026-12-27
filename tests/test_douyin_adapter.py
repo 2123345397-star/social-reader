@@ -118,7 +118,7 @@ def test_short_link_resolves_before_using_local_api(video_post):
     assert result.public_metrics == {"likes": 7, "comments": 2, "shares": 0, "collects": 4, "plays": 42}
     assert result.media_urls[0].model_dump() == {
         "type": "video", "url": "https://media.example/video.mp4",
-        "cover_url": "https://media.example/cover.jpg", "width": 720, "height": 1280, "duration_sec": 2.5,
+        "cover_url": "https://media.example/cover.jpg", "alt_text": None, "width": 720, "height": 1280, "duration_sec": 2.5,
     }
     assert result.auth_mode_used == "no_login"
 

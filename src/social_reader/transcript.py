@@ -15,7 +15,7 @@ from .adapters._ytdlp import Extract, access_error, extract_info, options
 from .adapters.bilibili import VIDEO_ID as BILIBILI_ID
 from .adapters.bilibili import bilibili_target, fetch_bilibili_subtitles
 from .adapters.douyin import POST_ID, _canonical, _post_parts, download_douyin_video, resolve_douyin
-from .adapters.x import STATUS_PATH
+from .adapters.x import STATUS_PATH, FetchJSON, download_x_video, fetch_x_subtitles, resolve_x
 from .adapters.youtube import VIDEO_ID as YOUTUBE_ID
 from .adapters.youtube import TranscriptFetcher, canonical_youtube, fetch_youtube_subtitles, youtube_video_id
 from .config import Settings
@@ -105,6 +105,7 @@ def get_transcript(
     transcript_fetcher: TranscriptFetcher | None = None, ytdlp_extract: Extract | None = None,
     subtitle_downloader: SubtitleDownloader | None = None,
     audio_downloader: AudioDownloader | None = None, asr_transcriber: AsrTranscriber | None = None,
+    x_fetch_json: FetchJSON | None = None,
 ) -> TranscriptResult:
     result = TranscriptResult(ok=False, platform="unknown")
     try:
@@ -140,6 +141,14 @@ def get_transcript(
                 subtitle_downloader=subtitle_downloader, http_client=http_client, resolver=resolver,
             )
         elif platform == "x":
+            if not use_byo_cookie and (ytdlp_extract is None or x_fetch_json is not None):
+                fx_result = fetch_x_subtitles(
+                    canonical_url, languages=languages, settings=settings, fetch_json=x_fetch_json,
+                    http_client=http_client, resolver=resolver, subtitle_downloader=subtitle_downloader,
+                )
+                if fx_result is not None and (fx_result.ok or (fx_result.error and fx_result.error.code == "ssrf_blocked")):
+                    return fx_result
+
             def x_tracks(cookie: Path | None) -> TranscriptResult:
                 try:
                     info = (ytdlp_extract or extract_info)(canonical_url, options(settings, platform, cookie) | {
@@ -185,13 +194,23 @@ def get_transcript(
             return result
         try:
             with TemporaryDirectory(prefix="social-reader-") as directory:
-                if platform == "douyin" and cookie:
+                if platform == "douyin" and audio_downloader is None:
                     resolved = resolve_douyin(canonical_url, settings=settings, http_client=http_client,
-                                              resolver=resolver, use_byo_cookie=True)
+                                              resolver=resolver, use_byo_cookie=cookie is not None)
+                    result.auth_mode_used = resolved.auth_mode_used
+                    result.warnings.extend(resolved.warnings)
                     if not resolved.ok:
                         result.error = resolved.error
                         return result
                     audio = download_douyin_video(resolved, Path(directory), settings, http_client, resolver)
+                elif platform == "x" and audio_downloader is None:
+                    try:
+                        audio = _download_audio(canonical_url, Path(directory), options(settings, platform, cookie))
+                    except (DownloadError, ExtractorError, OSError, ValueError):
+                        resolved = resolve_x(canonical_url, settings=settings, fetch_json=x_fetch_json)
+                        if not resolved.ok:
+                            raise
+                        audio = download_x_video(resolved, Path(directory), settings, http_client, resolver)
                 else:
                     audio = (audio_downloader or _download_audio)(
                         canonical_url, Path(directory), options(settings, platform, cookie),

@@ -168,6 +168,46 @@ def test_real_local_ffmpeg(tmp_path):
     assert all(f.timestamp_sec is None for f in sequential.frames)
     assert len(list(out.iterdir())) == 8
 
+    sheet_dir = tmp_path / "sheet"
+    sheet = extract_keyframes(
+        str(source), count=4, max_width=480, start_sec=0.4, end_sec=1.6, contact_sheet=True,
+        output_dir=str(sheet_dir), settings=Settings(),
+    )
+    assert sheet.ok and sheet.contact_sheet_path and Path(sheet.contact_sheet_path).is_file()
+    assert [f.timestamp_sec for f in sheet.frames] == [0.55, 0.85, 1.15, 1.45]
+    assert len(list(sheet_dir.iterdir())) == 1
+
+
+def test_time_window_validation_and_contact_sheet_offline(tmp_path, installed_binaries):
+    source = tmp_path / "local.mp4"
+    source.write_bytes(b"video")
+
+    assert extract_keyframes(str(source), start_sec=-1).error.code == "invalid_input"
+    assert extract_keyframes(str(source), start_sec=5, end_sec=5).error.code == "invalid_input"
+    assert extract_keyframes(str(source), start_sec=True).error.code == "invalid_input"
+    assert extract_keyframes(
+        str(source), start_sec=10, probe_duration=lambda *_: 5.0, frame_extractor=lambda *_: None,
+    ).error.code == "invalid_input"
+
+    seen_times = []
+
+    def fake_extract(exe, video, target, width, t, count, timeout):
+        seen_times.append(t)
+        target.write_bytes(JPEG)
+
+    def fake_sheet(exe, frames, target, max_width, timeout):
+        assert len(frames) == 4
+        target.write_bytes(JPEG)
+
+    out = tmp_path / "out_sheet"
+    res = extract_keyframes(
+        str(source), count=4, start_sec=10, end_sec=20, contact_sheet=True, output_dir=str(out),
+        probe_duration=lambda *_: 60.0, frame_extractor=fake_extract, sheet_composer=fake_sheet,
+    )
+    assert res.ok and seen_times == [11.25, 13.75, 16.25, 18.75]
+    assert res.contact_sheet_path and Path(res.contact_sheet_path).is_file()
+    assert len(list(out.iterdir())) == 1 and all(f.path == res.contact_sheet_path for f in res.frames)
+
 
 def test_douyin_video_is_pinned_and_cleaned_up(tmp_path, installed_binaries):
     from json import dumps

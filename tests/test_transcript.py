@@ -166,3 +166,58 @@ def test_default_audio_downloader_and_whisper_wiring_use_no_browser_cookies(monk
         f"yt:{YOUTUBE_ID}", settings=SETTINGS, prefer_subtitles=False, allow_local_asr=True,
     )
     assert result.ok and result.full_text == "Recognized"
+
+
+def test_douyin_no_login_asr_uses_resolve_and_direct_download():
+    import json
+    import httpx
+
+    seen = []
+
+    def respond(request):
+        seen.append(request.headers["Host"])
+        if request.headers["Host"] == "www.iesdouyin.com":
+            post = {"aweme_id": "123", "video": {"play_addr": {"url_list": ["https://video.cdn.example/clip.mp4"]}}}
+            data = {"loaderData": {"video_main": {"videoInfoRes": {"item_list": [post]}}}}
+            return httpx.Response(200, text="window._ROUTER_DATA=" + json.dumps(data))
+        return httpx.Response(200, content=b"mp4bytes")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = transcript.get_transcript(
+            "douyin:123",
+            settings=SETTINGS,
+            allow_local_asr=True,
+            http_client=client,
+            resolver=lambda _: ["8.8.8.8"],
+            asr_transcriber=lambda audio, _: (
+                [transcript.TranscriptSegment(start_sec=0.0, end_sec=1.5, text="Douyin speech")],
+                "zh",
+            ),
+        )
+    assert result.ok and result.source == "local_asr" and result.auth_mode_used == "no_login"
+    assert result.full_text == "Douyin speech"
+    assert seen == ["www.iesdouyin.com", "video.cdn.example"]
+
+
+def test_x_transcript_tries_fxembed_captions_before_ytdlp():
+    payload = {
+        "code": 200,
+        "tweet": {
+            "id": "888",
+            "media": {
+                "videos": [{
+                    "url": "https://video.twimg.com/v.mp4",
+                    "captions": [{"language": "en", "format": "vtt", "url": "https://video.twimg.com/c.vtt"}],
+                }]
+            },
+        },
+    }
+    res = transcript.get_transcript(
+        "x:888",
+        settings=SETTINGS,
+        x_fetch_json=lambda *_: (200, payload),
+        ytdlp_extract=lambda *_: pytest.fail("yt-dlp should not run when FxEmbed captions succeed"),
+        resolver=lambda _: ["8.8.8.8"],
+        subtitle_downloader=lambda *_: "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nDirect X caption.\n",
+    )
+    assert res.ok and res.source == "subtitles" and res.full_text == "Direct X caption."

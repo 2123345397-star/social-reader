@@ -31,6 +31,7 @@ class MediaItem(BaseModel):
     type: Literal["video", "image", "audio", "unknown"]
     url: str
     cover_url: str | None = None
+    alt_text: str | None = None
     width: int | None = None
     height: int | None = None
     duration_sec: float | None = None
@@ -97,6 +98,7 @@ class KeyframeResult(BaseModel):
     source_type: Literal["url", "local_file", "unknown"] = "unknown"
     duration_sec: float | None = None
     output_dir: str | None = None
+    contact_sheet_path: str | None = None
     frames: list[KeyframeItem] = Field(default_factory=list)
     auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
     warnings: list[str] = Field(default_factory=list)

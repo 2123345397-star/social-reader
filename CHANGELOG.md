@@ -2,6 +2,17 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.1.1] - 2026-12-27
+
+### Added
+- **Token-saving `extract_keyframes` options**: `contact_sheet=True` composes sampled frames into a single FFmpeg tiled JPEG grid (embedding 1 `ImageContent` block instead of N), and `start_sec`/`end_sec` enable targeted timestamp-window sampling for long videos.
+- **Multimodal `resolve_link(..., include_images=True)`**: Embeds up to 4 post images (X photo posts, X Articles, Douyin image notes) directly as MCP `ImageContent` blocks via DNS-pinned public-IP download with no cookies.
+- **Deep X / Twitter long-text, image, and video reading**: Preserves full Note Tweet text (`raw_text`), formats X Article Draft.js blocks as Markdown, extracts `article.cover_media`, `article.media_entities`, quoted-post media, and photo `alt_text`, uses FxEmbed v2 `/2/thread/{id}` (with `/2/status/{id}` fallback) including thread media, reads FxEmbed no-login `APIVideoCaption` tracks first in `get_transcript`, and falls back to FxEmbed direct MP4 streams when yt-dlp fails on X videos.
+
+### Fixed
+- **Douyin no-login local ASR**: `get_transcript(..., allow_local_asr=True)` now resolves and downloads Douyin videos via `resolve_douyin` + `download_douyin_video` in both `no_login` and `byo_cookie` modes instead of falling into unauthenticated `yt-dlp`.
+- **Token-efficient Agent guidance**: Updated `SKILL.md` with a text-and-transcript-first pyramid so agents skip unnecessary frame extraction on talking-head videos and prefer `contact_sheet=true` / `start_sec`/`end_sec` when inspecting visuals.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

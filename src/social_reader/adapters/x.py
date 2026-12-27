@@ -1,16 +1,21 @@
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+import httpx
+
 from ..config import Settings
 from ..cookies import cookie_hint
-from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult
+from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult, TranscriptResult
+from ..url_guard import Resolver, UrlGuardError, guarded_public_media_download
 from ._fields import epoch_utc, hashtags, http_url, identifier, integer, items, number, record, text
+from ._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, read_tracks
 
 API = "https://api.fxtwitter.com"
 STATUS_PATH = re.compile(
@@ -59,10 +64,32 @@ def _published_at(tweet: dict) -> str | None:
     return None
 
 
+def _format_block(block: dict) -> str | None:
+    body = text(block.get("text"))
+    if not body:
+        return None
+    kind = text(block.get("type"))
+    if kind == "header-one":
+        return f"# {body}"
+    if kind == "header-two":
+        return f"## {body}"
+    if kind == "header-three":
+        return f"### {body}"
+    if kind == "unordered-list-item":
+        return f"- {body}"
+    if kind == "ordered-list-item":
+        return f"1. {body}"
+    if kind == "blockquote":
+        return "\n".join(f"> {line}" for line in body.splitlines())
+    if kind == "code-block":
+        return f"```\n{body}\n```"
+    return body
+
+
 def _article_text(article: dict) -> str | None:
     content = article.get("content")
     blocks = items(record(content).get("blocks") or content or article.get("blocks"))
-    paragraphs = [text(record(block).get("text")) for block in blocks]
+    paragraphs = [_format_block(record(block)) for block in blocks]
     return (
         "\n\n".join(filter(None, paragraphs))
         or text(content)
@@ -73,19 +100,50 @@ def _article_text(article: dict) -> str | None:
 
 def _tweet_text(tweet: dict) -> str:
     article = record(tweet.get("article"))
-    parts = [text(tweet.get("text")), _article_text(article)]
+    base = text(tweet.get("text"))
+    raw = text(record(tweet.get("raw_text")).get("text"))
+    body = raw if raw and (not base or len(raw) > len(base)) else base
+    parts = [body, _article_text(article)]
     return "\n\n".join(dict.fromkeys(filter(None, parts)))
 
 
-def _media(tweet: dict) -> list[MediaItem]:
+def _article_media_item(entity: dict) -> MediaItem | None:
+    info = record(entity.get("media_info")) or entity
+    if url := http_url(info.get("original_img_url") or info.get("url")):
+        return MediaItem(
+            type="image",
+            url=url,
+            alt_text=text(info.get("alt_text") or info.get("altText")),
+            width=integer(info.get("original_img_width") or info.get("width")),
+            height=integer(info.get("original_img_height") or info.get("height")),
+        )
+    variants = [
+        record(v) for v in items(info.get("variants"))
+        if http_url(record(v).get("url")) and "mp4" in (text(record(v).get("content_type")) or "mp4").lower()
+    ]
+    if variants:
+        best = max(variants, key=lambda v: integer(v.get("bit_rate")) or 0)
+        return MediaItem(
+            type="video",
+            url=best["url"],
+            cover_url=http_url(info.get("preview_image_url") or info.get("thumbnail_url")),
+            width=integer(info.get("width")),
+            height=integer(info.get("height")),
+            duration_sec=(ms / 1000) if (ms := number(info.get("duration_millis"))) is not None else None,
+        )
+    return None
+
+
+def _collect_media(tweet: dict, by_url: dict[str, MediaItem]) -> None:
     media = record(tweet.get("media"))
+    external = [media["external"]] if isinstance(media.get("external"), dict) else []
     groups = (
         ("image", items(media.get("photos"))),
         ("video", items(media.get("videos"))),
         ("video", items(media.get("gifs"))),
+        ("video", external),
         ("unknown", items(media.get("all"))),
     )
-    by_url: dict[str, MediaItem] = {}
     for kind, entries in groups:
         for entry in entries:
             item = record(entry)
@@ -102,34 +160,58 @@ def _media(tweet: dict) -> list[MediaItem]:
                 type=media_type,
                 url=url,
                 cover_url=http_url(item.get("thumbnail_url") or item.get("thumbnail")),
+                alt_text=text(item.get("altText") or item.get("alt_text")),
                 width=integer(item.get("width")),
                 height=integer(item.get("height")),
                 duration_sec=duration if duration is not None else (
                     duration_ms / 1000 if duration_ms is not None else None
                 ),
             )
+    article = record(tweet.get("article"))
+    if article:
+        for entity in [record(article.get("cover_media")), *items(article.get("media_entities"))]:
+            parsed = _article_media_item(record(entity))
+            if parsed and parsed.url not in by_url:
+                by_url[parsed.url] = parsed
+
+
+def _media(tweet: dict) -> list[MediaItem]:
+    by_url: dict[str, MediaItem] = {}
+    _collect_media(tweet, by_url)
+    quote = record(tweet.get("quote") or tweet.get("quoted_tweet"))
+    if quote:
+        _collect_media(quote, by_url)
     return list(by_url.values())
 
 
-def _thread_text(payload: dict, tweet_id: str) -> str:
-    containers = [payload, record(payload.get("data")), record(payload.get("tweet"))]
+def _thread_entries(payload: dict, tweet_id: str) -> tuple[str, list[dict]]:
+    containers = [payload, record(payload.get("data")), record(payload.get("tweet")), record(payload.get("status"))]
     containers.append(record(containers[1].get("post")))
     context = []
+    posts = []
     seen = {tweet_id}
     for container in containers:
         for key in ("thread", "replies", "conversation"):
             value = container.get(key)
-            entries = items(value) or items(record(value).get("posts") or record(value).get("tweets"))
+            entries = (
+                items(value)
+                or items(record(value).get("statuses"))
+                or items(record(value).get("posts"))
+                or items(record(value).get("tweets"))
+            )
             for entry in entries:
                 post = record(entry)
+                if "status" in post and isinstance(post["status"], dict):
+                    post = record(post["status"])
                 post_id = identifier(post.get("id"))
                 content = _tweet_text(post)
                 if not content or (post_id or content) in seen:
                     continue
                 seen.add(post_id or content)
+                posts.append(post)
                 handle = text(record(post.get("author")).get("screen_name"))
                 context.append(f"@{handle}: {content}" if handle else content)
-    return "\n\n".join(context)
+    return "\n\n".join(context), posts
 
 
 def resolve_x(
@@ -228,10 +310,89 @@ def resolve_x(
         media_urls=_media(tweet),
     )
     if include_thread:
-        status, payload = fetch(f"/2/status/{tweet_id}")
-        context = _thread_text(payload, tweet_id) if status == 200 else ""
+        status, payload = fetch(f"/2/thread/{tweet_id}")
+        context, thread_posts = _thread_entries(payload, tweet_id) if status == 200 else ("", [])
+        if not context:
+            status, payload = fetch(f"/2/status/{tweet_id}")
+            context, thread_posts = _thread_entries(payload, tweet_id) if status == 200 else ("", [])
         if context:
             result.text_content = "\n\n".join(filter(None, [content, f"Thread and replies:\n{context}"]))
+            media_by_url = {item.url: item for item in result.media_urls}
+            for post in thread_posts:
+                _collect_media(post, media_by_url)
+            result.media_urls = list(media_by_url.values())
         else:
             result.warnings.append("FxEmbed v2 did not return thread or reply context. The original post is included.")
     return result
+
+
+X_CAPTION_DOMAINS = ("x.com", "twitter.com", "twimg.com", "fxtwitter.com")
+
+
+def fetch_x_subtitles(
+    url: str,
+    *,
+    languages: Sequence[str] | None = None,
+    settings: Settings | None = None,
+    fetch_json: FetchJSON | None = None,
+    http_client: httpx.Client | None = None,
+    resolver: Resolver | None = None,
+    subtitle_downloader: SubtitleDownloader | None = None,
+) -> TranscriptResult | None:
+    """Try FxEmbed video captions without login before falling back to yt-dlp."""
+    match = STATUS_PATH.fullmatch(urlsplit(url).path)
+    if match is None:
+        return None
+    handle, tweet_id = match.group("handle", "id")
+    handle = handle if handle and handle.lower() != "i" else None
+    settings = settings or Settings.from_env()
+    canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
+    path = f"/{handle}/status/{tweet_id}" if handle else f"/status/{tweet_id}"
+    try:
+        if fetch_json is None:
+            status, payload = _fetch_json(f"{API}{path}", settings.timeout_sec, settings.user_agent)
+        else:
+            status, payload = fetch_json(f"{API}{path}", settings.timeout_sec)
+    except (OSError, ValueError):
+        return None
+    payload = record(payload)
+    tweet = record(payload.get("tweet") or payload.get("status"))
+    if status != 200 or not tweet:
+        return None
+
+    manual: dict[str, list[dict]] = {}
+    auto: dict[str, list[dict]] = {}
+    for source in (tweet, record(tweet.get("quote") or tweet.get("quoted_tweet"))):
+        for video in items(record(source.get("media")).get("videos")):
+            for cap in items(record(video).get("captions")):
+                cap = record(cap)
+                lang = text(cap.get("language")) or "und"
+                fmt = (text(cap.get("format")) or "vtt").lower()
+                target_bucket = auto if cap.get("auto_generated") else manual
+                if cap_url := http_url(cap.get("url")):
+                    target_bucket.setdefault(lang, []).append({"ext": fmt, "url": cap_url})
+    if not manual and not auto:
+        return None
+
+    result = TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url)
+    return read_tracks(
+        result, {"subtitles": manual, "automatic_captions": auto},
+        DEFAULT_LANGUAGES if languages is None else languages,
+        settings=settings, domains=X_CAPTION_DOMAINS,
+        headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
+        downloader=subtitle_downloader,
+    )
+
+
+def download_x_video(
+    post: ResolveResult, directory: Path, settings: Settings,
+    client: httpx.Client | None, resolver: Resolver | None,
+) -> Path:
+    for media in post.media_urls:
+        if media.type == "video":
+            return guarded_public_media_download(
+                media.url, directory / "video.mp4", timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
+                headers={"User-Agent": settings.user_agent, "Referer": "https://x.com/"},
+                client=client, resolver=resolver, allow_fake_ip=settings.allow_fake_ip,
+            )
+    raise UrlGuardError("not_found", "The X post has no direct video stream.")

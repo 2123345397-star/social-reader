@@ -62,7 +62,7 @@ def test_stdio_tool_registration(tmp_path):
     assert command
 
     async def run_session():
-        params = StdioServerParameters(command=command, args=["run", "social-reader-mcp"],
+        params = StdioServerParameters(command=command, args=["run", "--no-sync", "social-reader-mcp"],
                                        env={"UV_CACHE_DIR": str(tmp_path / "uv-cache")})
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as client:
@@ -92,7 +92,9 @@ def test_platform_routes_return_schema_offline(link, platform, monkeypatch):
         return ResolveResult(platform=platform, canonical_url=url)
 
     monkeypatch.setattr(adapters, f"resolve_{platform}", mock_adapter)
-    result = resolve_link(link)
+    reply = resolve_link(link)
+    assert isinstance(reply, CallToolResult)
+    result = reply.structuredContent
     assert set(result) == SCHEMA_KEYS
     assert result["ok"] and result["platform"] == platform
     assert result["canonical_url"] == link and result["error"] is None
@@ -168,3 +170,43 @@ def test_keyframe_multimodal_result(tmp_path, monkeypatch, include_images):
     if include_images:
         assert isinstance(reply.content[1], ImageContent)
         assert reply.content[1].mimeType == "image/jpeg" and reply.content[1].data == encoded
+
+
+def test_resolve_link_embeds_post_images_when_requested(monkeypatch):
+    from social_reader.schemas import MediaItem
+
+    jpeg = b"\xff\xd8\xff\xe0test-jpeg"
+    result = ResolveResult(
+        platform="x", id="123", canonical_url="https://x.com/a/status/123", text_content="Chart post",
+        media_urls=[MediaItem(type="image", url="https://pbs.twimg.com/media/1.jpg", alt_text="Chart")],
+    )
+    monkeypatch.setattr(server, "read_link", lambda *args, **kwargs: result)
+    monkeypatch.setattr(server, "guarded_public_image_bytes", lambda url, **kwargs: (jpeg, "image/jpeg"))
+
+    reply = asyncio.run(mcp.call_tool("resolve_link", {"url_or_text": "https://x.com/a/status/123", "include_images": True}))
+    assert isinstance(reply, CallToolResult)
+    assert len(reply.content) == 2
+    assert isinstance(reply.content[1], ImageContent) and reply.content[1].mimeType == "image/jpeg"
+    encoded = base64.b64encode(jpeg).decode("ascii")
+    assert reply.content[1].data == encoded and encoded not in json.dumps(reply.structuredContent)
+
+
+def test_extract_keyframes_contact_sheet_embeds_single_image(tmp_path, monkeypatch):
+    sheet = tmp_path / "sheet.jpg"
+    sheet.write_bytes(b"\xff\xd8\xffsheet")
+    items = [
+        KeyframeItem(index=i, timestamp_sec=float(i), path=str(sheet), width=640, height=360, size_bytes=8)
+        for i in range(1, 5)
+    ]
+    result = KeyframeResult(
+        platform="local", source_type="local_file", contact_sheet_path=str(sheet), frames=items,
+    )
+    monkeypatch.setattr(server, "read_keyframes", lambda *args, **kwargs: result)
+    reply = asyncio.run(mcp.call_tool("extract_keyframes", {
+        "url_or_local_path": "demo.mp4", "contact_sheet": True, "include_images": True,
+    }))
+    assert isinstance(reply, CallToolResult)
+    assert len(reply.content) == 2
+    assert isinstance(reply.content[1], ImageContent)
+    assert reply.structuredContent["contact_sheet_path"] == str(sheet)
+    assert len(reply.structuredContent["frames"]) == 4

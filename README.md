@@ -6,9 +6,9 @@ An MIT-licensed MCP server and agent skill for reading social posts, transcripts
 
 | Tool | What it reads |
 | --- | --- |
-| `resolve_link` | Public metadata, metrics, and media URLs for X/Twitter, Douyin, YouTube, and Bilibili |
-| `get_transcript` | Timed subtitles when available, with optional local speech recognition |
-| `extract_keyframes` | JPEG frames from a video on any of the four platforms, or from a local file |
+| `resolve_link` | Public metadata, long-form X Articles, metrics, media URLs, and optional embedded post images (`include_images=true`) for X/Twitter, Douyin, YouTube, and Bilibili |
+| `get_transcript` | Timed speech captions when available (YouTube, Bilibili, FxEmbed X captions), with optional local speech recognition |
+| `extract_keyframes` | JPEG frames or a token-saving `contact_sheet=true` grid from a social video (optional `start_sec`/`end_sec` window) or local file |
 
 ## Access tiers
 
@@ -63,7 +63,7 @@ Install [SKILL.md](SKILL.md) as the `social-reader` skill in your client to teac
 
 Pass a video URL, pasted share text, a Bilibili `BV…` or `av…` ID, or a prefixed ID such as `yt:Ab1_CD2-ef3`. Use `languages` to order subtitle language preferences. The result includes the selected language, full text, and start and end times for each segment when available.
 
-YouTube first uses `youtube-transcript-api` and falls back to yt-dlp subtitle metadata. YouTube often blocks datacenter IPs. A residential connection may work more reliably. Bilibili uses a platform Referer for requests and may limit public playback to about 480p. X subtitles depend on the media tracks exposed upstream. Douyin subtitle tracks are currently unavailable through the adapter.
+YouTube first uses `youtube-transcript-api` and falls back to yt-dlp subtitle metadata. YouTube often blocks datacenter IPs. A residential connection may work more reliably. Bilibili uses a platform Referer for requests and may limit public playback to about 480p (and often requires sign-in for captions). X checks FxEmbed video captions first and falls back to yt-dlp subtitles. Douyin has no public subtitle track; with `allow_local_asr=true`, the server resolves and downloads the Douyin video stream directly for local speech recognition (including without sign-in when the public share page or `DOUYIN_API_BASE_URL` exposes the video).
 
 Set `allow_local_asr=true` to use an installed faster-whisper backend when subtitles are unavailable. Set `prefer_subtitles=false` to start with local ASR. The server downloads an available audio-only stream into a temporary directory and removes it after transcription. `SOCIAL_READER_ASR_MODEL`, `SOCIAL_READER_ASR_DEVICE`, and `SOCIAL_READER_ASR_COMPUTE_TYPE` default to `small`, `auto`, and `int8`. The base install returns `asr_unavailable` if the backend is missing. This project omits a packaged ASR extra because standard PyAV wheels used by faster-whisper contain GPL-enabled FFmpeg. [PyAV wheel build options](https://github.com/PyAV-Org/PyAV/blob/v19.1.0/scripts/build-deps)
 
@@ -71,13 +71,13 @@ Set `allow_local_asr=true` to use an installed faster-whisper backend when subti
 
 Install `ffmpeg` locally and put it on PATH, or set `SOCIAL_READER_FFMPEG_PATH` to its executable. The server also looks for `ffprobe` beside FFmpeg or on PATH. Set `SOCIAL_READER_FFPROBE_PATH` to override discovery. Neither binary is bundled or downloaded.
 
-Call `extract_keyframes` with a post URL, share text, supported video ID, or local video path. The default is six evenly spaced interior samples. Set `count` to 1–12 and `max_width` to 128–2048 (default 1024). Without a usable duration, FFmpeg samples sequentially and timestamps are null. Short or damaged videos can return fewer frames and a warning. Remote video acquisition is limited to 256 MiB and prefers streams up to 720p.
+Call `extract_keyframes` with a post URL, share text, supported video ID, or local video path. The default is six evenly spaced interior samples. Set `count` to 1–12 and `max_width` to 128–2048 (default 1024). For long videos, pass `start_sec` and `end_sec` to sample only a targeted segment (for example after finding key moments in `get_transcript`), and set `contact_sheet=true` to tile all sampled frames into a single grid JPEG to save vision tokens. Without a usable duration, FFmpeg samples sequentially and timestamps are null. Short or damaged videos can return fewer frames and a warning. Remote video acquisition is limited to 256 MiB and prefers streams up to 720p (falling back to FxEmbed's direct video stream on X if yt-dlp fails).
 
 ```json
-{"url_or_local_path": "D:/Videos/demo.mp4", "count": 4, "max_width": 640, "include_images": true}
+{"url_or_local_path": "D:/Videos/demo.mp4", "count": 6, "max_width": 960, "start_sec": 30, "end_sec": 120, "contact_sheet": true, "include_images": true}
 ```
 
-Each result includes absolute JPEG paths, pixel dimensions and file sizes. `include_images=true` also returns MCP image blocks. Use `false` for metadata alone. An explicit `output_dir` takes precedence over a run directory under `SOCIAL_READER_KEYFRAMES_DIR`. The default root is `social-reader/keyframes` inside the system temp directory. The server removes downloaded source videos after extraction and leaves the JPEGs for the caller.
+Each result includes absolute JPEG paths, pixel dimensions, file sizes, and `contact_sheet_path` when `contact_sheet=true`. `include_images=true` returns MCP image blocks (a single tiled image when `contact_sheet=true`, or individual frames otherwise). Use `false` for metadata alone. An explicit `output_dir` takes precedence over a run directory under `SOCIAL_READER_KEYFRAMES_DIR`. The default root is `social-reader/keyframes` inside the system temp directory. The server removes downloaded source videos after extraction and leaves the JPEGs for the caller.
 
 ## Optional local cookies
 

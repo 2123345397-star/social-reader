@@ -241,4 +241,57 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
                         stream.write(chunk)
                 return destination
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        raise UrlGuardError("upstream_error", "Could not download the resolved Douyin video.") from None
+        raise UrlGuardError("upstream_error", "Could not download the resolved video.") from None
+
+
+IMAGE_LIMIT = 4 * 1024 * 1024
+
+
+def _image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return None
+
+
+def guarded_public_image_bytes(
+    url: str, *, timeout: float, max_redirects: int, user_agent: str,
+    resolver: Resolver | None = None, client: httpx.Client | None = None,
+    allow_fake_ip: bool = False, max_bytes: int = IMAGE_LIMIT,
+) -> tuple[bytes, str]:
+    """Download a public image URL supplied by an adapter with pinned DNS and no cookies."""
+    headers = {"User-Agent": user_agent, "Accept": "image/*", "Accept-Encoding": "identity"}
+    try:
+        for hop in range(max_redirects + 1):
+            host = (urlsplit(url).hostname or "").removesuffix(".")
+            with guarded_stream("GET", url, domains=(host,), timeout=timeout, resolver=resolver, client=client,
+                                pin_client=True, allow_fake_ip=allow_fake_ip, headers=headers) as response:
+                if response.status_code in REDIRECT_STATUSES:
+                    if hop == max_redirects:
+                        raise UrlGuardError("redirect_limit", "The image exceeded the redirect limit.")
+                    if not (location := response.headers.get("Location")):
+                        raise UrlGuardError("upstream_error", "The image redirect has no location.")
+                    url = urljoin(url, location)
+                    continue
+                response.raise_for_status()
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise UrlGuardError("upstream_error", "The image response used an unexpected encoding.")
+                if int(response.headers.get("Content-Length", 0)) > max_bytes:
+                    raise UrlGuardError("upstream_error", "The image exceeds the 4 MB download limit.")
+                body = bytearray()
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    if len(body) + len(chunk) > max_bytes:
+                        raise UrlGuardError("upstream_error", "The image exceeds the 4 MB download limit.")
+                    body.extend(chunk)
+                raw = bytes(body)
+                mime = _image_mime(raw)
+                if not mime:
+                    raise UrlGuardError("upstream_error", "The downloaded image format is unsupported.")
+                return raw, mime
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        raise UrlGuardError("upstream_error", "Could not download the resolved image.") from None
