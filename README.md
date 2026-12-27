@@ -51,11 +51,24 @@ command = "uv"
 args = ["--directory", "/path/to/social-reader", "run", "social-reader-mcp"]
 ```
 
-You can also run directly from a Git URL with `uvx`:
+You can also run directly from GitHub with `uvx` (pin a release tag for reproducibility):
 
 ```powershell
-uvx --from git+https://github.com/<owner>/social-reader social-reader-mcp
+uvx --from "git+https://github.com/2123345397-star/social-reader@v0.1.2" social-reader-mcp
 ```
+
+### Standalone CLI & Cloud Agents (Meta Muse / OpenAI Dots / Gemini Agent)
+
+`social-reader` also ships a standalone JSON CLI (`social-reader`) for shell-only sandboxes and persistent cloud VMs — zero open ports and zero `sudo`:
+
+```bash
+uv tool install --from "git+https://github.com/2123345397-star/social-reader@v0.1.2" social-reader
+social-reader resolve "https://x.com/jack/status/20"
+social-reader transcript "https://www.youtube.com/watch?v=jNQXAC9IVRw" --lang en --lang zh
+social-reader keyframes "https://www.douyin.com/video/<id>" --count 6 --contact-sheet
+```
+
+See [Cloud Agent Setup Guide](docs/cloud-agents.md) for safe, non-resetting installation instructions and ready-to-paste prompts for Meta Muse, OpenAI Dots, and Gemini Agent.
 
 Install [SKILL.md](SKILL.md) as the `social-reader` skill in your client to teach it when to call the tools.
 

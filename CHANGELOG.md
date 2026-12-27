@@ -2,6 +2,13 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.1.2] - 2026-12-27
+
+### Added
+- **Standalone JSON CLI (`social-reader`)**: Added `resolve`, `transcript`, and `keyframes` subcommands (`social_reader.cli:main`) so shell-only sandboxes and cloud agent VMs can invoke `social-reader` directly with zero open ports and zero new dependencies.
+- **Cloud Agent Setup Guide**: Added `docs/cloud-agents.md` with pinned, zero-`sudo`, persistent user-space installation instructions and ready-to-paste prompts for Meta Muse, OpenAI Dots, and Gemini Agent.
+- **Hardened Cloud Prompt-Injection Boundary**: Updated `SKILL.md` with explicit instructions prohibiting autonomous agents from executing commands or actions embedded in fetched social content and clarifying CLI fallback usage.
+
 ## [0.1.1] - 2026-12-27
 
 ### Added
