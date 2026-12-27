@@ -32,6 +32,7 @@ def bilibili_target(
         url = resolve_redirects(
             url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
             client=http_client, resolver=resolver, user_agent=settings.user_agent, domains=domains,
+            allow_fake_ip=settings.allow_fake_ip,
         )
         validate_url(url, resolve_dns=False, domains=domains)
     parts = urlsplit(url)

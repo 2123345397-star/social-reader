@@ -44,6 +44,7 @@ class Settings:
     ffmpeg_path: str | None = None
     ffprobe_path: str | None = None
     keyframes_dir: str | None = None
+    allow_fake_ip: bool = False
 
     def __post_init__(self) -> None:
         base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
@@ -90,6 +91,7 @@ class Settings:
             ffmpeg_path=env.get("SOCIAL_READER_FFMPEG_PATH") or None,
             ffprobe_path=env.get("SOCIAL_READER_FFPROBE_PATH") or None,
             keyframes_dir=env.get("SOCIAL_READER_KEYFRAMES_DIR") or None,
+            allow_fake_ip=(env.get("SOCIAL_READER_ALLOW_FAKE_IP") or "").strip().lower() in {"1", "true", "yes", "on"},
             timeout_sec=timeout,
             max_redirects=max_redirects,
             asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "small",

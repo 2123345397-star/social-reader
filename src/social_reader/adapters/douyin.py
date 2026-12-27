@@ -213,7 +213,7 @@ def _mobile_page(
         headers["Cookie"] = header
     with guarded_stream(
         "GET", url, timeout=settings.timeout_sec, client=http_client, resolver=resolver,
-        headers=headers,
+        headers=headers, allow_fake_ip=settings.allow_fake_ip,
     ) as response:
         if response.status_code != 200:
             return response.status_code, ""
@@ -251,6 +251,7 @@ def resolve_douyin(
             url = resolve_redirects(
                 url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
                 client=http_client, resolver=resolver, user_agent=settings.user_agent,
+                allow_fake_ip=settings.allow_fake_ip,
             )
             host = (urlsplit(url).hostname or "").removesuffix(".")
         if not any(matches_domain(host, domain) for domain in DOMAINS["douyin"]):
@@ -312,7 +313,7 @@ def download_douyin_video(post: ResolveResult, directory: Path, settings: Settin
             return guarded_public_media_download(
                 media.url, directory / "video", timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
                 headers={"User-Agent": MOBILE_USER_AGENT, "Referer": "https://www.douyin.com/"},
-                client=client, resolver=resolver,
+                client=client, resolver=resolver, allow_fake_ip=settings.allow_fake_ip,
             )
     if any(media.type == "image" for media in post.media_urls):
         raise UrlGuardError("invalid_input", "This Douyin post is an image note rather than a video.")

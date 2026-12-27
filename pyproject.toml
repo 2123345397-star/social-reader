@@ -1,10 +1,23 @@
 [project]
 name = "social-reader"
 version = "0.1.0"
-description = "Read public social media links through MCP"
+description = "Read public social media links, transcripts, and video keyframes through MCP"
+readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = ["mcp", "fastmcp", "social-media", "douyin", "twitter", "x", "youtube", "bilibili", "transcript", "keyframes"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = [
     "mcp>=1.2.0,<2",
     "httpx>=0.28,<1",

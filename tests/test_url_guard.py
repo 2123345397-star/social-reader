@@ -178,3 +178,26 @@ def test_default_transport_pins_dns_and_keeps_http_host_and_tls_sni(monkeypatch,
     url = "https://t.co/abc"
     assert resolve_redirects(url, resolver=resolver) == url
     assert resolved_hosts == ["t.co"]
+
+
+def test_fake_ip_is_blocked_by_default_with_hint_and_opt_in_still_blocks_private_ips():
+    with pytest.raises(UrlGuardError) as raised:
+        validate_url("https://www.iesdouyin.com/share/video/123/", resolver=lambda _: ["198.18.0.98"])
+    assert raised.value.code == "ssrf_blocked"
+    assert "SOCIAL_READER_ALLOW_FAKE_IP=1" in raised.value.message
+
+    assert validate_url(
+        "https://www.iesdouyin.com/share/video/123/",
+        resolver=lambda _: ["198.18.0.98"],
+        allow_fake_ip=True,
+    ) == "https://www.iesdouyin.com/share/video/123/"
+
+    for blocked in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1"):
+        with pytest.raises(UrlGuardError) as private_err:
+            validate_url(
+                "https://www.iesdouyin.com/share/video/123/",
+                resolver=lambda _: [blocked],
+                allow_fake_ip=True,
+            )
+        assert private_err.value.code == "ssrf_blocked"
+        assert "SOCIAL_READER_ALLOW_FAKE_IP" not in private_err.value.message

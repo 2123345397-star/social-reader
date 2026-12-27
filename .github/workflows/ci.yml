@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install ffmpeg --no-progress -y
+
+      - name: Sync dependencies
+        run: uv sync --dev --frozen
+
+      - name: Run test suite (including real FFmpeg and MCP stdio tests)
+        run: uv run pytest -v
+
+      - name: Verify zero GPL/AGPL dependencies
+        shell: bash
+        run: |
+          uv run python - <<'PY'
+          import importlib.metadata as m
+          import sys
+
+          bad = []
+          for dist in m.distributions():
+              meta = dist.metadata
+              fields = [
+                  meta.get("License-Expression") or "",
+                  meta.get("License") or "",
+                  *(c for c in (meta.get_all("Classifier") or []) if "License" in c),
+              ]
+              text = " ".join(fields)
+              upper = text.upper()
+              if any(tok in upper for tok in ("GPL", "AGPL")) and "LGPL" not in upper:
+                  bad.append((meta.get("Name"), dist.version, text[:120]))
+
+          if bad:
+              print("Disallowed copyleft licenses detected:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("License check passed: zero GPL/AGPL distributions installed.")
+          PY

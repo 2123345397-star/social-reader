@@ -59,6 +59,7 @@ def _target(
             url = resolve_redirects(
                 url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
                 client=http_client, resolver=resolver, user_agent=settings.user_agent, domains=DOMAINS["douyin"],
+                allow_fake_ip=settings.allow_fake_ip,
             )
             if detect_platform(url) != platform:
                 raise UrlGuardError("unsupported_domain", "The short link did not lead to Douyin.")

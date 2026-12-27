@@ -33,6 +33,7 @@ def routed_url(
         return resolve_redirects(
             url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
             client=http_client, resolver=resolver, user_agent=settings.user_agent,
+            allow_fake_ip=settings.allow_fake_ip,
         )
     return url
 

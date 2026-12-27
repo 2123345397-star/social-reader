@@ -24,6 +24,7 @@ REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 IPV6_TRANSITION_NETWORKS = tuple(
     ip_network(network) for network in ("64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2002::/16")
 )
+FAKE_IP_NETWORK = ip_network("198.18.0.0/15")
 
 
 class UrlGuardError(Exception):
@@ -44,7 +45,19 @@ def matches_domain(host: str, domain: str) -> bool:
     return host == domain or host.endswith(f".{domain}")
 
 
-def is_public_ip(ip_str: str) -> bool:
+def _is_fake_ip(ip_str: str) -> bool:
+    try:
+        ip = ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(ip, IPv6Address):
+        if ip.scope_id or ip.ipv4_mapped is None:
+            return False
+        ip = ip.ipv4_mapped
+    return ip in FAKE_IP_NETWORK
+
+
+def is_public_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
     try:
         ip = ip_address(ip_str)
     except ValueError:
@@ -56,6 +69,8 @@ def is_public_ip(ip_str: str) -> bool:
             ip = ip.ipv4_mapped
         elif ip.is_site_local or any(ip in net for net in IPV6_TRANSITION_NETWORKS):
             return False
+    if allow_fake_ip and ip in FAKE_IP_NETWORK:
+        return True
     return ip.is_global and not ip.is_multicast and not ip.is_reserved
 
 
@@ -63,21 +78,29 @@ def _resolve_host(host: str) -> Iterable[str]:
     return (address[0] for *_, address in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
 
 
-def _public_addresses(host: str, resolver: Resolver | None) -> list[str]:
+def _public_addresses(host: str, resolver: Resolver | None, *, allow_fake_ip: bool = False) -> list[str]:
     try:
         addresses = list((resolver or _resolve_host)(host))
     except OSError:
         raise UrlGuardError("upstream_error", "Could not resolve the upstream hostname.") from None
     if not addresses:
         raise UrlGuardError("upstream_error", "The upstream hostname has no addresses.")
-    if not all(is_public_ip(address) for address in addresses):
+    if not all(is_public_ip(address, allow_fake_ip=allow_fake_ip) for address in addresses):
+        if not allow_fake_ip and all(is_public_ip(address, allow_fake_ip=True) for address in addresses) and any(
+            _is_fake_ip(address) for address in addresses
+        ):
+            raise UrlGuardError(
+                "ssrf_blocked",
+                "The hostname resolved to 198.18.0.0/15 (local TUN/Fake-IP range). "
+                "Bypass Fake-IP for supported domains or set SOCIAL_READER_ALLOW_FAKE_IP=1 on trusted local desktops.",
+            )
         raise UrlGuardError("ssrf_blocked", "The hostname resolved to a non-public address.")
     return addresses
 
 
 def validate_url(
     url: str, *, resolve_dns: bool = True, resolver: Resolver | None = None,
-    domains: tuple[str, ...] | None = None,
+    domains: tuple[str, ...] | None = None, allow_fake_ip: bool = False,
 ) -> str:
     if any(char.isspace() or ord(char) < 32 or char in "\\\x7f" for char in url):
         raise UrlGuardError("invalid_input", "The URL contains invalid characters.")
@@ -106,7 +129,7 @@ def validate_url(
     if port not in (None, 443 if parts.scheme == "https" else 80):
         raise UrlGuardError("ssrf_blocked", "Only the standard HTTP and HTTPS ports are allowed.")
     if resolve_dns:
-        _public_addresses(host, resolver)
+        _public_addresses(host, resolver, allow_fake_ip=allow_fake_ip)
     return url
 
 
@@ -121,10 +144,11 @@ def guarded_stream(
     headers: dict[str, str] | None = None,
     domains: tuple[str, ...] | None = None,
     pin_client: bool = False,
+    allow_fake_ip: bool = False,
 ) -> Iterator[httpx.Response]:
     validate_url(url, resolve_dns=False, domains=domains)
     host = (urlsplit(url).hostname or "").removesuffix(".")
-    addresses = _public_addresses(host, resolver)
+    addresses = _public_addresses(host, resolver, allow_fake_ip=allow_fake_ip)
     if client is not None and not pin_client:
         # A caller-supplied client owns its transport, including test transports.
         with client.stream(
@@ -153,13 +177,15 @@ def resolve_redirects(
     resolver: Resolver | None = None,
     user_agent: str | None = None,
     domains: tuple[str, ...] | None = None,
+    allow_fake_ip: bool = False,
 ) -> str:
     headers = {"User-Agent": user_agent} if user_agent else None
     for hop in range(max_redirects + 1):
         try:
             for method in ("HEAD", "GET"):
                 with guarded_stream(
-                    method, url, timeout=timeout, client=client, resolver=resolver, headers=headers, domains=domains,
+                    method, url, timeout=timeout, client=client, resolver=resolver, headers=headers,
+                    domains=domains, allow_fake_ip=allow_fake_ip,
                 ) as response:
                     status = response.status_code
                     location = response.headers.get("Location")
@@ -186,7 +212,7 @@ MEDIA_LIMIT = 256 * 1024 * 1024
 
 def guarded_public_media_download(url: str, destination: Path, *, timeout: float, max_redirects: int,
                                   headers: dict[str, str], resolver: Resolver | None = None,
-                                  client: httpx.Client | None = None) -> Path:
+                                  client: httpx.Client | None = None, allow_fake_ip: bool = False) -> Path:
     """Download a media URL supplied by the Douyin adapter, including rotating CDN hosts."""
     media_headers = {k: v for k, v in headers.items() if k.lower() in {"user-agent", "referer"}}
     try:
@@ -194,7 +220,8 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
             # Only the platform page is allowlisted. CDN hosts still pass all public URL and DNS checks.
             host = (urlsplit(url).hostname or "").removesuffix(".")
             with guarded_stream("GET", url, domains=(host,), timeout=timeout, resolver=resolver, client=client,
-                                pin_client=True, headers={**media_headers, "Accept-Encoding": "identity"}) as response:
+                                pin_client=True, allow_fake_ip=allow_fake_ip,
+                                headers={**media_headers, "Accept-Encoding": "identity"}) as response:
                 if response.status_code in REDIRECT_STATUSES:
                     if hop == max_redirects:
                         raise UrlGuardError("redirect_limit", "The media exceeded the redirect limit.")

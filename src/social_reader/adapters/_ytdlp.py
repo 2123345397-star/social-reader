@@ -22,7 +22,9 @@ def options(settings: Settings, platform: Platform, cookie: Path | None = None) 
     if platform == "bilibili":
         headers["Referer"] = BILIBILI_REFERER
     return {
-        **({"cookiefile": str(cookie), "logger": PRIVATE_LOGGER} if cookie else {}),
+        **({"cookiefile": str(cookie)} if cookie else {}),
+        "logger": PRIVATE_LOGGER,
+        "noprogress": True,
         "skip_download": True,
         "quiet": True,
         "no_warnings": True,
@@ -47,8 +49,12 @@ def access_error(exc: Exception, platform: Platform) -> ErrorInfo:
     if any(term in reason for term in ("429", "too many requests", "rate limit", "412", "risk control")):
         return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests.")
     if any(term in reason for term in ("sign in", "sign-in", "login", "log in", "private", "401", "403", "blocked", "cookies", "members-only")):
+        message = (
+            f"{label} requires sign-in to access subtitles for this video."
+            if "subtitle" in reason else f"{label} denied public access to this video."
+        )
         return ErrorInfo(
-            code="auth_required", message=f"{label} denied public access to this video.",
+            code="auth_required", message=message,
             hint="YouTube often blocks datacenter IPs. Residential connections work best." if platform == "youtube" else None,
         )
     if any(term in reason for term in ("404", "410", "not found", "unavailable", "does not exist", "removed", "deleted")):

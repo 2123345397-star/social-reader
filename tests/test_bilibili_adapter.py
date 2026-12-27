@@ -173,3 +173,13 @@ def test_subtitle_extraction_keeps_ytdlp_from_following_recursive_results(monkey
     monkeypatch.setattr(bilibili.YoutubeDL, "extract_info", extract)
     result = bilibili.fetch_bilibili_subtitles(VIDEO)
     assert not result.ok and result.error.code == "no_transcript"
+
+
+def test_ytdlp_options_suppress_stdio_output_and_subtitle_login_error_is_clear():
+    from social_reader.adapters._ytdlp import PRIVATE_LOGGER, access_error, options
+    from social_reader.config import Settings
+
+    opts = options(Settings(), "bilibili")
+    assert opts["noprogress"] is True and opts["logger"] is PRIVATE_LOGGER
+    err = access_error(Exception("Bilibili requires login for these subtitles."), "bilibili")
+    assert err.code == "auth_required" and "subtitles" in err.message

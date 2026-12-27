@@ -16,26 +16,26 @@ An MIT-licensed MCP server and agent skill for reading social posts, transcripts
 2. **Tier 2 · Local processing** uses an optional speech recognition backend for ASR and an external FFmpeg installation for JPEG frames.
 3. **Tier 3 · Optional local cookies** let the platform use your existing access when a public request is blocked or you explicitly select authenticated access.
 
-## Windows startup
+## Quick start
 
-Install [uv](https://docs.astral.sh/uv/) and run this from the repository. uv provisions Python 3.11 or newer and installs the dependencies.
+Install [uv](https://docs.astral.sh/uv/) and run this from the repository checkout. uv provisions Python 3.11 or newer and installs the dependencies.
 
 ```powershell
 uv run social-reader-mcp
 ```
 
-This is a stdio server. The process waits for input from the MCP client.
+This is a stdio server. The process waits for JSON-RPC input from the MCP client.
 
 ### Antigravity and Claude Code
 
-Add this entry to Antigravity's raw `mcp_config.json` or Claude Code's project `.mcp.json`. Replace the example path with your checkout. [Antigravity MCP configuration](https://antigravity.google/docs/mcp/?tab=ide) · [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp)
+Add this entry to Antigravity's `~/.gemini/config/mcp_config.json` or Claude Code's `.mcp.json` / `~/.claude.json`. Replace `/path/to/social-reader` with your checkout path (use forward slashes on Windows, e.g. `C:/path/to/social-reader`). [Antigravity MCP configuration](https://antigravity.google/docs/mcp/?tab=ide) · [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp)
 
 ```json
 {
   "mcpServers": {
     "social-reader": {
       "command": "uv",
-      "args": ["--directory", "D:/111daima/touxi", "run", "social-reader-mcp"]
+      "args": ["--directory", "/path/to/social-reader", "run", "social-reader-mcp"]
     }
   }
 }
@@ -48,7 +48,13 @@ Add this to your Codex `config.toml`. [Codex MCP configuration](https://develope
 ```toml
 [mcp_servers.social-reader]
 command = "uv"
-args = ["--directory", "D:/111daima/touxi", "run", "social-reader-mcp"]
+args = ["--directory", "/path/to/social-reader", "run", "social-reader-mcp"]
+```
+
+You can also run directly from a Git URL with `uvx`:
+
+```powershell
+uvx --from git+https://github.com/<owner>/social-reader social-reader-mcp
 ```
 
 Install [SKILL.md](SKILL.md) as the `social-reader` skill in your client to teach it when to call the tools.
@@ -98,9 +104,9 @@ The adapter first calls `GET /api/v1/douyin/video` with the post ID on Evil0ctal
 
 Use this project for personal study, reading, and organizing material you are authorized to access. Respect platform rules and privacy. Bulk privacy scraping and commercial redistribution of watermark-stripped material are outside this scope. The server has zero telemetry and ships with no accounts, credentials, or cookies.
 
-User-provided links must match the platform domain allowlist and use standard HTTP(S) ports. Public requests to share pages, short-link hops, and Bilibili subtitle URLs validate every DNS answer and connect to a checked public IP. Bilibili subtitle responses are limited to 4 MB. The operator-configured Douyin API may be local and receives a numeric post ID or canonical Douyin post URL with redirects disabled.
+User-provided links must match the platform domain allowlist and use standard HTTP(S) ports. Public requests to share pages, short-link hops, and Bilibili subtitle URLs validate every DNS answer and connect to a checked public IP. On trusted local desktops using a Fake-IP TUN VPN (`198.18.0.0/15`), set `SOCIAL_READER_ALLOW_FAKE_IP=1` (off by default; private, loopback, link-local, and metadata IPs remain blocked). Bilibili subtitle responses are limited to 4 MB. The operator-configured Douyin API may be local and receives a numeric post ID or canonical Douyin post URL with redirects disabled.
 
-The project is MIT-licensed. Its dependency lock contains no GPL or AGPL packages. The required HTTPX stack includes the MPL-2.0 CA bundle `certifi`. [certifi license](https://github.com/certifi/python-certifi/blob/master/LICENSE)
+The project is MIT-licensed. Its dependency lock contains no GPL or AGPL packages. The required HTTPX stack includes the MPL-2.0 CA bundle `certifi`. [certifi license](https://github.com/certifi/python-certifi/blob/master/LICENSE) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Development
 

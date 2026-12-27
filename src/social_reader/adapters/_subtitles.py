@@ -74,7 +74,7 @@ def _download(
             hop_headers["Cookie"] = header
         with guarded_stream(
             "GET", url, timeout=settings.timeout_sec, domains=domains, client=client, resolver=resolver,
-            headers=hop_headers,
+            headers=hop_headers, allow_fake_ip=settings.allow_fake_ip,
         ) as response:
             location = response.headers.get("Location")
             if response.status_code in REDIRECT_STATUSES and location:
@@ -138,7 +138,7 @@ def read_tracks(
                     raw = _download(url, settings, domains, headers, client, resolver,
                                     result.platform if use_cookie else None)
                 else:
-                    validate_url(url, domains=domains, resolver=resolver)
+                    validate_url(url, domains=domains, resolver=resolver, allow_fake_ip=settings.allow_fake_ip)
                     raw = downloader(url, settings.timeout_sec)
             if len(raw if isinstance(raw, bytes) else raw.encode()) > SUBTITLE_LIMIT:
                 raise ValueError("The subtitle exceeded 4 MB.")
