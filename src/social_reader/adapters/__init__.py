@@ -34,6 +34,8 @@ def routed_url(
             url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
             client=http_client, resolver=resolver, user_agent=settings.user_agent,
             allow_fake_ip=settings.allow_fake_ip,
+            trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+            proxy_url=settings.proxy_for("x"),
         )
     return url
 
@@ -56,13 +58,13 @@ def resolve_link(
         raise UrlGuardError("unsupported_domain", "The link host is outside the supported domains.")
     except UrlGuardError as exc:
         return ResolveResult(
-            ok=False, platform="unknown", error=ErrorInfo(code=exc.code, message=exc.message),
+            ok=False, platform="unknown", error=ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint),
         )
     except (OSError, ValueError) as exc:
         return ResolveResult(
             ok=False, platform=platform,
             error=ErrorInfo(
                 code="upstream_error", message="The social-reader settings could not be loaded.",
-                hint=str(exc) if isinstance(exc, ValueError) and str(exc).startswith("DOUYIN_API_BASE_URL") else None,
+                hint=str(exc) if isinstance(exc, ValueError) and str(exc).startswith(("DOUYIN_API_BASE_URL", "DOUYIN_API_TOKEN")) else None,
             ),
         )

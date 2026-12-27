@@ -60,6 +60,8 @@ def _target(
                 url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
                 client=http_client, resolver=resolver, user_agent=settings.user_agent, domains=DOMAINS["douyin"],
                 allow_fake_ip=settings.allow_fake_ip,
+                trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+                proxy_url=settings.proxy_for("douyin"),
             )
             if detect_platform(url) != platform:
                 raise UrlGuardError("unsupported_domain", "The short link did not lead to Douyin.")
@@ -116,7 +118,7 @@ def get_transcript(
         result.id, result.canonical_url = video_id, canonical_url
     except UrlGuardError as exc:
         result.error = ErrorInfo(
-            code=exc.code, message=exc.message, hint=ID_HINT if exc.code == "invalid_input" else None,
+            code=exc.code, message=exc.message, hint=exc.hint or (ID_HINT if exc.code == "invalid_input" else None),
         )
         return result
     except (OSError, ValueError):
@@ -148,6 +150,8 @@ def get_transcript(
                 )
                 if fx_result is not None and (fx_result.ok or (fx_result.error and fx_result.error.code == "ssrf_blocked")):
                     return fx_result
+                if fx_result and fx_result.error:
+                    result.warnings.extend(filter(None, [fx_result.error.message, fx_result.error.hint]))
 
             def x_tracks(cookie: Path | None) -> TranscriptResult:
                 try:
@@ -160,8 +164,11 @@ def get_transcript(
                         headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
                         downloader=subtitle_downloader, use_cookie=cookie is not None,
                     )
+                except UrlGuardError as exc:
+                    result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+                    return result
                 except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-                    result.error = access_error(exc, platform)
+                    result.error = access_error(exc, platform, settings)
                     return result
 
             result = with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
@@ -169,10 +176,10 @@ def get_transcript(
             result.warnings.append("The Douyin adapter does not expose public subtitle tracks.")
         if result.ok or (result.error and result.error.code == "ssrf_blocked"):
             return result
-        if not allow_local_asr and result.error and result.error.code in {"auth_required", "rate_limited"}:
+        if not allow_local_asr and result.error and result.error.code != "no_transcript":
             return result
         if result.error and result.error.code != "no_transcript":
-            result.warnings.append(result.error.message)
+            result.warnings.extend(filter(None, [result.error.message, result.error.hint]))
 
     if not allow_local_asr:
         result.error = ErrorInfo(
@@ -225,10 +232,10 @@ def get_transcript(
                     result.error = ErrorInfo(code="upstream_error", message="Local speech recognition failed.")
                     return result
         except UrlGuardError as exc:
-            result.error = ErrorInfo(code=exc.code, message=exc.message)
+            result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
             return result
         except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-            result.error = access_error(exc, platform)
+            result.error = access_error(exc, platform, settings)
             return result
         if not segments:
             result.error = ErrorInfo(code="no_transcript", message="Local speech recognition found no speech.")

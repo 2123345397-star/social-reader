@@ -2,6 +2,20 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.1] - 2026-12-27
+
+### Added
+- **Explicit trusted proxy & per-platform proxy support**: Added `SOCIAL_READER_TRUST_ENV_PROXY=1` (global opt-in) and per-platform `SOCIAL_READER_DOUYIN_PROXY`, `SOCIAL_READER_X_PROXY`, `SOCIAL_READER_BILIBILI_PROXY`, `SOCIAL_READER_YOUTUBE_PROXY` across all four HTTP stacks (`httpx`, `urllib`, `yt-dlp`, `requests`). Strict URL allowlists, literal-IP/credential rejection, hop-by-hop redirect validation, known media CDN allowlisting (`MEDIA_PROXY_DOMAINS`), and `.netrc`-disabled verified TLS stay enforced.
+- **Verified system / custom root CA support**: Added `SOCIAL_READER_USE_SYSTEM_CERTS` (auto-enabled when `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, or `CURL_CA_BUNDLE` is set; explicit `0` disables auto-selection), enabling `yt-dlp` `compat_opts={"no-certifi"}`, system/bundle SSL contexts in `httpx`/`requests`/`urllib`, while strictly keeping TLS certificate and hostname verification enabled.
+- **Actionable DNS & TLS error codes**: Extended `ErrorCode` with `dns_error` and `tls_error`, propagated `UrlGuardError.hint` across all adapters and tools, and surfaced sanitized diagnostic reasons (with credential/cookie redaction) instead of swallowing transport exceptions into generic `upstream_error`.
+- **Bilibili 412 public view API fallback**: Removed the non-browser `User-Agent: social-reader/...` override on Bilibili `yt-dlp` requests and added a guarded fallback to `api.bilibili.com/x/web-interface/view` when `yt-dlp` hits HTTP 412 / rate-limiting (returning metadata & cover with a clear warning).
+- **Optional `DOUYIN_API_TOKEN` Bearer auth**: Sends `Authorization: Bearer <token>` exclusively to the operator-configured `DOUYIN_API_BASE_URL` (never to Douyin share pages or media CDNs), plus realistic mobile headers on the share page.
+- **Ephemeral cloud VM setup docs**: Updated `README.md`, `docs/cloud-agents.md`, `SECURITY.md`, `SKILL.md`, and `.env.example` with `uvx` zero-install usage, idempotent startup bootstrap, persistent volume `UV_TOOL_DIR`/`UV_TOOL_BIN_DIR`, accurate Fake-IP guidance, and honest cloud datacenter notes for Douyin and Bilibili.
+
+### Fixed
+- **Bilibili risk-control error classification**: Mapped HTTP `412`, `Precondition Failed`, `-352` / `(352)`, `风控`, `v_voucher`, and subtitle HTTP `412` to `rate_limited` with cloud/egress hints, using structured status inspection and bounded patterns so numeric video IDs no longer misclassify TLS/DNS errors.
+- **X FxEmbed error propagation**: Stopped swallowing `OSError`/`ValueError` in `adapters/x.py` into `(0, {})`, surfacing `dns_error`, `tls_error`, and sanitized `upstream_error` with proxy/CA hints while preserving graceful v2 thread fallback.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

@@ -379,16 +379,16 @@ def extract_audio(
                             try:
                                 media = download_x_video(post, attempt_dir, settings, http_client, resolver)
                                 return process(media)
-                            except UrlGuardError:
-                                pass
-                    result.error = access_error(exc, platform)
+                            except UrlGuardError as fallback:
+                                result.warnings.extend(filter(None, [fallback.message, fallback.hint]))
+                    result.error = access_error(exc, platform, settings)
                     return result
                 return process(media)
 
             return with_cookie_access(platform, settings, use_byo_cookie, result, download)
     except UrlGuardError as exc:
         hint = "Use resolve_link to inspect the image URLs directly." if "image note" in exc.message else None
-        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=hint)
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint or hint)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         result.error = ErrorInfo(code="upstream_error", message="Could not extract or analyze the audio track.")
     return result

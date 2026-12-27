@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,17 +11,33 @@ from yt_dlp.utils import DownloadError, ExtractorError
 
 from ..config import Settings
 from ..cookies import with_cookie_access
-from ..schemas import ErrorInfo, ResolveResult, TranscriptResult
-from ..url_guard import DOMAINS, Resolver, UrlGuardError, extract_url, resolve_redirects, validate_url
-from ._fields import items, record, text
+from ..schemas import Author, ErrorInfo, MediaItem, ResolveResult, TranscriptResult
+from ..url_guard import (
+    DOMAINS,
+    Resolver,
+    UrlGuardError,
+    extract_url,
+    guarded_stream,
+    resolve_redirects,
+    validate_url,
+)
+from ._fields import epoch_utc, http_url, identifier, integer, items, record, text
 from ._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, read_tracks
-from ._ytdlp import Extract, access_error, extract_info, options, resolve_metadata
+from ._ytdlp import BILIBILI_REFERER, Extract, access_error, extract_info, options, resolve_metadata
 
 VIDEO_ID = re.compile(r"BV[0-9A-Za-z]{10}|av[0-9]+")
 VIDEO_PATH = re.compile(rf"/video/({VIDEO_ID.pattern})/?")
 PAGE = re.compile(r"[0-9]+")
 BILIBILI_HOSTS = {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}
 SUBTITLE_DOMAINS = ("bilibili.com", "hdslb.com", "bilivideo.com", "bilivideo.cn")
+BILIBILI_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+VIEW_FALLBACK_WARNING = (
+    "Bilibili rate-limited the full video page; fell back to the public view API "
+    "(metadata and cover only, no direct video streams)."
+)
 
 
 def bilibili_target(
@@ -33,6 +50,8 @@ def bilibili_target(
             url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
             client=http_client, resolver=resolver, user_agent=settings.user_agent, domains=domains,
             allow_fake_ip=settings.allow_fake_ip,
+            trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+            proxy_url=settings.proxy_for("bilibili"),
         )
         validate_url(url, resolve_dns=False, domains=domains)
     parts = urlsplit(url)
@@ -54,9 +73,12 @@ class BiliBiliIE(YtDlpBiliBiliIE):
         response = self._download_json(
             "https://api.bilibili.com/x/player/wbi/v2", video_id,
             query={"aid": aid, "cid": cid} if aid else {"bvid": video_id, "cid": cid},
-            note="Extracting subtitle metadata", headers=self._HEADERS, fatal=False,
+            note="Extracting subtitle metadata", headers=self._HEADERS,
         )
-        subtitles = record(record(record(response).get("data")).get("subtitle"))
+        data = record(record(response).get("data"))
+        if record(response).get("code") in (-352, "-352") or data.get("v_voucher"):
+            raise ExtractorError("Bilibili risk control (-352).", expected=True)
+        subtitles = record(data.get("subtitle"))
         tracks = {}
         for entry in items(subtitles.get("subtitles")):
             entry = record(entry)
@@ -66,7 +88,7 @@ class BiliBiliIE(YtDlpBiliBiliIE):
                 tracks.setdefault(language, []).append({
                     "ext": "json", "url": f"https:{url}" if url.startswith("//") else url,
                 })
-        if not tracks and record(record(response).get("data")).get("need_login_subtitle"):
+        if not tracks and data.get("need_login_subtitle"):
             raise ExtractorError("Bilibili requires login for these subtitles.", expected=True)
         return tracks
 
@@ -81,6 +103,86 @@ def _extract_subtitle_metadata(url: str, options: dict) -> dict:
         return info
 
 
+def _public_view_fallback(
+    video_id: str,
+    canonical_url: str,
+    *,
+    settings: Settings,
+    http_client: httpx.Client | None,
+    resolver: Resolver | None,
+) -> ResolveResult | None:
+    query = f"bvid={video_id}" if video_id.startswith("BV") else f"aid={video_id[2:]}"
+    view_url = f"https://api.bilibili.com/x/web-interface/view?{query}"
+    headers = {
+        "User-Agent": BILIBILI_BROWSER_UA,
+        "Referer": BILIBILI_REFERER,
+        "Origin": "https://www.bilibili.com",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    try:
+        with guarded_stream(
+            "GET", view_url, timeout=settings.timeout_sec, domains=("bilibili.com",),
+            client=http_client, resolver=resolver, headers=headers,
+            allow_fake_ip=settings.allow_fake_ip, trust_env_proxy=settings.trust_env_proxy,
+            use_system_certs=settings.use_system_certs, proxy_url=settings.proxy_for("bilibili"),
+        ) as response:
+            if response.status_code != 200:
+                return None
+            body = bytearray()
+            for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                body.extend(chunk)
+                if len(body) > 4 * 1024 * 1024:
+                    return None
+        payload = record(json.loads(body.decode(response.encoding or "utf-8", errors="replace")))
+    except (UrlGuardError, httpx.HTTPError, OSError, ValueError):
+        return None
+    if payload.get("code") != 0:
+        return None
+    data = record(payload.get("data"))
+    if not data:
+        return None
+    owner = record(data.get("owner"))
+    mid = identifier(owner.get("mid"))
+    author = Author(
+        name=text(owner.get("name")),
+        id=mid,
+        url=f"https://space.bilibili.com/{mid}" if mid else None,
+    )
+    stat = record(data.get("stat"))
+    metrics = {
+        key: count
+        for key, field in (
+            ("views", "view"),
+            ("likes", "like"),
+            ("comments", "reply"),
+            ("coins", "coin"),
+            ("favorites", "favorite"),
+            ("shares", "share"),
+        )
+        if (count := integer(stat.get(field))) is not None
+    }
+    pic = text(data.get("pic"))
+    if pic and pic.startswith("http://"):
+        pic = "https://" + pic[len("http://"):]
+    cover = http_url(pic)
+    media = [MediaItem(type="image", url=cover)] if cover else []
+    tag = text(data.get("tname"))
+    return ResolveResult(
+        platform="bilibili",
+        id=video_id,
+        canonical_url=canonical_url,
+        title=text(data.get("title")),
+        author=author if any(author.model_dump().values()) else None,
+        published_at=epoch_utc(data.get("pubdate")),
+        text_content=text(data.get("desc")) or "",
+        tags=[tag] if tag else [],
+        public_metrics=metrics,
+        media_urls=media,
+        warnings=[VIEW_FALLBACK_WARNING],
+    )
+
+
 def resolve_bilibili(
     url: str, *, settings: Settings | None = None, http_client: httpx.Client | None = None,
     resolver: Resolver | None = None, ytdlp_extract: Extract | None = None,
@@ -93,14 +195,25 @@ def resolve_bilibili(
             extract_url(url), settings=settings, http_client=http_client, resolver=resolver,
         )
         result = resolve_metadata(result, settings, ytdlp_extract, use_byo_cookie)
+        if (
+            not result.ok
+            and result.error
+            and result.error.code == "rate_limited"
+            and (ytdlp_extract is None or http_client is not None)
+        ):
+            fallback = _public_view_fallback(
+                result.id, result.canonical_url, settings=settings, http_client=http_client, resolver=resolver,
+            )
+            if fallback is not None:
+                return fallback
         if result.ok and result.auth_mode_used == "no_login" and not any(
             media.height and media.height > 480 for media in result.media_urls if media.type == "video"
         ):
             result.warnings.append("Bilibili may cap playback at about 480p without sign-in.")
     except UrlGuardError as exc:
-        result.error = ErrorInfo(code=exc.code, message=exc.message)
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
     except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-        result.error = access_error(exc, "bilibili")
+        result.error = access_error(exc, "bilibili", settings)
     return result
 
 
@@ -118,7 +231,7 @@ def fetch_bilibili_subtitles(
             url, settings=settings, http_client=http_client, resolver=resolver,
         )
     except UrlGuardError as exc:
-        result.error = ErrorInfo(code=exc.code, message=exc.message)
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
         return result
 
     def attempt(cookie: Path | None) -> TranscriptResult:
@@ -127,12 +240,16 @@ def fetch_bilibili_subtitles(
                 "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
             }
             info = (ytdlp_extract or _extract_subtitle_metadata)(result.canonical_url, extract_options)
+        except UrlGuardError as exc:
+            result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+            return result
         except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-            result.error = access_error(exc, "bilibili")
+            result.error = access_error(exc, "bilibili", settings)
             return result
         return read_tracks(
             result, info, DEFAULT_LANGUAGES if languages is None else languages,
-            settings=settings, domains=SUBTITLE_DOMAINS, headers=extract_options["http_headers"],
+            settings=settings, domains=SUBTITLE_DOMAINS,
+            headers={"User-Agent": BILIBILI_BROWSER_UA, **extract_options["http_headers"]},
             client=http_client, resolver=resolver, downloader=subtitle_downloader, use_cookie=cookie is not None,
         )
 

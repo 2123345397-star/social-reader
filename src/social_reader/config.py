@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 from . import __version__
 
+TRUTHY = {"1", "true", "yes", "on"}
+CA_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 
 def _read_env() -> dict[str, str]:
     try:
@@ -30,6 +32,7 @@ def _read_env() -> dict[str, str]:
 @dataclass(frozen=True)
 class Settings:
     douyin_api_base_url: str | None = None
+    douyin_api_token: str | None = None
     timeout_sec: float = 15.0
     max_redirects: int = 5
     user_agent: str = f"social-reader/{__version__}"
@@ -41,10 +44,16 @@ class Settings:
     x_cookies_file: str | None = None
     bilibili_cookies_file: str | None = None
     youtube_cookies_file: str | None = None
+    douyin_proxy: str | None = None
+    x_proxy: str | None = None
+    bilibili_proxy: str | None = None
+    youtube_proxy: str | None = None
     ffmpeg_path: str | None = None
     ffprobe_path: str | None = None
     keyframes_dir: str | None = None
     allow_fake_ip: bool = False
+    trust_env_proxy: bool = False
+    use_system_certs: bool = False
 
     def __post_init__(self) -> None:
         base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
@@ -67,9 +76,20 @@ class Settings:
                     "DOUYIN_API_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment."
                 ) from None
         object.__setattr__(self, "douyin_api_base_url", base_url)
+        token = (self.douyin_api_token or "").strip() or None
+        if token and any(ord(char) < 32 or ord(char) == 127 for char in token):
+            raise ValueError("DOUYIN_API_TOKEN must not contain control characters.")
+        object.__setattr__(self, "douyin_api_token", token)
+        for field in ("douyin_proxy", "x_proxy", "bilibili_proxy", "youtube_proxy"):
+            object.__setattr__(self, field, (getattr(self, field) or "").strip() or None)
         timeout = self.timeout_sec if math.isfinite(self.timeout_sec) else 15.0
         object.__setattr__(self, "timeout_sec", max(0.1, timeout))
         object.__setattr__(self, "max_redirects", min(10, max(1, self.max_redirects)))
+
+    def proxy_for(self, platform: str) -> str | None:
+        if platform in {"douyin", "x", "bilibili", "youtube"}:
+            return getattr(self, f"{platform}_proxy")
+        return None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -82,16 +102,24 @@ class Settings:
             max_redirects = int(env.get("SOCIAL_READER_MAX_REDIRECTS", "5"))
         except ValueError:
             max_redirects = 5
+        cert_setting = env.get("SOCIAL_READER_USE_SYSTEM_CERTS", "").strip().lower()
         return cls(
             douyin_api_base_url=env.get("DOUYIN_API_BASE_URL"),
+            douyin_api_token=env.get("DOUYIN_API_TOKEN"),
             douyin_cookies_file=env.get("SOCIAL_READER_DOUYIN_COOKIES_FILE") or None,
             x_cookies_file=env.get("SOCIAL_READER_X_COOKIES_FILE") or None,
             bilibili_cookies_file=env.get("SOCIAL_READER_BILIBILI_COOKIES_FILE") or None,
             youtube_cookies_file=env.get("SOCIAL_READER_YOUTUBE_COOKIES_FILE") or None,
+            douyin_proxy=env.get("SOCIAL_READER_DOUYIN_PROXY") or None,
+            x_proxy=env.get("SOCIAL_READER_X_PROXY") or None,
+            bilibili_proxy=env.get("SOCIAL_READER_BILIBILI_PROXY") or None,
+            youtube_proxy=env.get("SOCIAL_READER_YOUTUBE_PROXY") or None,
             ffmpeg_path=env.get("SOCIAL_READER_FFMPEG_PATH") or None,
             ffprobe_path=env.get("SOCIAL_READER_FFPROBE_PATH") or None,
             keyframes_dir=env.get("SOCIAL_READER_KEYFRAMES_DIR") or None,
-            allow_fake_ip=(env.get("SOCIAL_READER_ALLOW_FAKE_IP") or "").strip().lower() in {"1", "true", "yes", "on"},
+            allow_fake_ip=env.get("SOCIAL_READER_ALLOW_FAKE_IP", "").strip().lower() in TRUTHY,
+            trust_env_proxy=env.get("SOCIAL_READER_TRUST_ENV_PROXY", "").strip().lower() in TRUTHY,
+            use_system_certs=cert_setting in TRUTHY if cert_setting else any(env.get(key) for key in CA_ENV),
             timeout_sec=timeout,
             max_redirects=max_redirects,
             asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "small",

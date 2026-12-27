@@ -28,7 +28,9 @@ def _tool_result(payload: dict[str, Any], media: Sequence[ImageContent | AudioCo
     )
 
 
-def _load_post_images(image_urls: list[str], settings: Settings) -> tuple[list[ImageContent], list[str]]:
+def _load_post_images(
+    image_urls: list[str], settings: Settings, platform: str = "unknown",
+) -> tuple[list[ImageContent], list[str]]:
     images: list[ImageContent] = []
     warnings: list[str] = []
     for url in image_urls[:MAX_EMBEDDED_POST_IMAGES]:
@@ -39,10 +41,12 @@ def _load_post_images(image_urls: list[str], settings: Settings) -> tuple[list[I
                 max_redirects=settings.max_redirects,
                 user_agent=settings.user_agent,
                 allow_fake_ip=settings.allow_fake_ip,
+                trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+                proxy_url=settings.proxy_for(platform),
             )
             images.append(ImageContent(type="image", mimeType=mime, data=base64.b64encode(raw).decode("ascii")))
         except UrlGuardError as exc:
-            warnings.append(f"Skipped embedding post image: {exc.message}")
+            warnings.append(" ".join(filter(None, [f"Skipped embedding post image: {exc.message}", exc.hint])))
     if len(image_urls) > MAX_EMBEDDED_POST_IMAGES:
         warnings.append(f"Embedded the first {MAX_EMBEDDED_POST_IMAGES} of {len(image_urls)} post images.")
     return images, warnings
@@ -66,7 +70,7 @@ def resolve_link(
     if result.ok and include_images:
         image_urls = [item.url for item in result.media_urls if item.type == "image"]
         if image_urls:
-            images, extra_warnings = _load_post_images(image_urls, Settings.from_env())
+            images, extra_warnings = _load_post_images(image_urls, Settings.from_env(), result.platform)
             result.warnings.extend(extra_warnings)
     return _tool_result(result.model_dump(mode="json"), images)
 

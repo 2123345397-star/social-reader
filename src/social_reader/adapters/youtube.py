@@ -1,3 +1,4 @@
+import os
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -5,13 +6,16 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from requests import RequestException, Session
+from requests.adapters import HTTPAdapter
 from youtube_transcript_api import FetchedTranscript, RequestBlocked, YouTubeTranscriptApi, YouTubeTranscriptApiException
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from ..config import Settings
 from ..cookies import with_cookie_access
 from ..schemas import ErrorInfo, ResolveResult, TranscriptResult, TranscriptSegment
-from ..url_guard import Resolver, UrlGuardError, extract_url, validate_url
+from ..url_guard import (
+    Resolver, UrlGuardError, classify_network_error, extract_url, resolve_proxy, system_ssl_context, validate_url,
+)
 from ._fields import number, text
 from ._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, fill_transcript, read_tracks
 from ._ytdlp import Extract, access_error, extract_info, options, resolve_metadata
@@ -58,9 +62,9 @@ def resolve_youtube(
         settings = settings or Settings.from_env()
         result = resolve_metadata(result, settings, ytdlp_extract, use_byo_cookie)
     except UrlGuardError as exc:
-        result.error = ErrorInfo(code=exc.code, message=exc.message)
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
     except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-        result.error = access_error(exc, "youtube")
+        result.error = access_error(exc, "youtube", settings)
     return result
 
 
@@ -70,7 +74,37 @@ def _fetch_transcript(video_id: str, languages: Sequence[str], settings: Setting
             kwargs.setdefault("timeout", settings.timeout_sec)
             return super().request(method, url, **kwargs)
 
+        def send(self, request, **kwargs):
+            proxy = resolve_proxy(
+                request.url, ("http", "https", "socks5", "socks5h"),
+                proxy_url=settings.proxy_for("youtube"), trust_env_proxy=settings.trust_env_proxy,
+            )
+            if proxy:
+                kwargs["proxies"] = {"all": proxy}
+            return super().send(request, **kwargs)
+
     with TimedSession() as session:
+        # Select only the environment proxy for each hop; requests' trust_env also reads .netrc credentials.
+        session.trust_env = False
+        if settings.use_system_certs:
+            bundle = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
+            if bundle:
+                session.verify = bundle
+            else:
+                context = system_ssl_context()
+
+                class SystemCAAdapter(HTTPAdapter):
+                    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+                        host, pool = super().build_connection_pool_key_attributes(request, verify, cert)
+                        pool["ssl_context"] = context
+                        return host, pool
+
+                    def proxy_manager_for(self, proxy, **kwargs):
+                        if urlsplit(proxy).scheme == "https":
+                            kwargs["proxy_ssl_context"] = context
+                        return super().proxy_manager_for(proxy, **kwargs)
+
+                session.mount("https://", SystemCAAdapter())
         tracks = list(YouTubeTranscriptApi(http_client=session).list(video_id))
         for language in languages:
             for track in tracks:
@@ -98,7 +132,12 @@ def _public_captions(video_id: str, languages: Sequence[str], settings: Settings
                 return True
     except RequestBlocked:
         result.warnings.append(DATACENTER_WARNING)
-    except (YouTubeTranscriptApiException, RequestException, ValueError, KeyError):
+    except UrlGuardError as exc:
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+    except (RequestException, OSError) as exc:
+        result.error = classify_network_error(exc, label="YouTube subtitles", trust_env_proxy=settings.trust_env_proxy,
+                                              use_system_certs=settings.use_system_certs)
+    except (YouTubeTranscriptApiException, ValueError, KeyError):
         pass
     return False
 
@@ -126,11 +165,15 @@ def fetch_youtube_subtitles(
             info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "youtube", cookie) | {
                 "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
             })
+        except UrlGuardError as exc:
+            result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+            return result
         except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-            result.error = access_error(exc, "youtube")
+            result.error = access_error(exc, "youtube", settings)
             if result.error.hint and result.error.hint not in result.warnings:
                 result.warnings.append(result.error.hint)
             return result
+        fast_path_error = result.error if cookie is None else None
         tracks = read_tracks(
             result, info, languages, settings=settings, domains=SUBTITLE_DOMAINS,
             headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
@@ -141,6 +184,8 @@ def fetch_youtube_subtitles(
                 and DATACENTER_WARNING in result.warnings):
             tracks.error = ErrorInfo(code="rate_limited", message="YouTube blocked the public subtitle request.",
                                      hint=DATACENTER_WARNING)
+        elif fast_path_error and tracks.error and tracks.error.code == "no_transcript":
+            tracks.error = fast_path_error
         return tracks
 
     return with_cookie_access("youtube", settings, use_byo_cookie, result, attempt)

@@ -13,11 +13,13 @@ from ..url_guard import (
     DOMAINS,
     Resolver,
     UrlGuardError,
+    classify_network_error,
     extract_url,
     guarded_public_media_download,
     guarded_stream,
     matches_domain,
     resolve_redirects,
+    system_ssl_context,
     validate_url,
 )
 from ._fields import epoch_utc, hashtags, http_url, identifier, integer, items, number, record, text
@@ -153,8 +155,11 @@ def _api_post(
 ) -> tuple[int, dict]:
     # The base address is trusted operator configuration. Redirects stay disabled
     # so the one configured endpoint cannot send the request somewhere else.
+    api_headers = {"User-Agent": settings.user_agent}
+    if settings.douyin_api_token:
+        api_headers["Authorization"] = f"Bearer {settings.douyin_api_token}"
     options = {
-        "headers": {"User-Agent": settings.user_agent},
+        "headers": api_headers,
         "follow_redirects": False,
         "timeout": settings.timeout_sec,
     }
@@ -199,7 +204,8 @@ def _api_post(
 
     if http_client is not None:
         return fetch(http_client)
-    with httpx.Client(trust_env=False) as client:
+    verify = {"verify": system_ssl_context()} if settings.use_system_certs else {}
+    with httpx.Client(trust_env=False, **verify) as client:
         return fetch(client)
 
 
@@ -208,12 +214,18 @@ def _mobile_page(
     use_cookie: bool,
 ) -> tuple[int, str]:
     url = f"https://www.iesdouyin.com/share/{kind}/{post_id}/"
-    headers = {"User-Agent": MOBILE_USER_AGENT}
+    headers = {
+        "User-Agent": MOBILE_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
     if use_cookie and (header := cookie_header_for(url, "douyin", settings)):
         headers["Cookie"] = header
     with guarded_stream(
         "GET", url, timeout=settings.timeout_sec, client=http_client, resolver=resolver,
         headers=headers, allow_fake_ip=settings.allow_fake_ip,
+        trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+        proxy_url=settings.proxy_for("douyin"),
     ) as response:
         if response.status_code != 200:
             return response.status_code, ""
@@ -238,10 +250,10 @@ def resolve_douyin(
     canonical_url = None
     hint = API_HINT if settings.douyin_api_base_url else MOBILE_HINT
 
-    def error(code: ErrorCode, message: str) -> ResolveResult:
+    def error(code: ErrorCode, message: str, network_hint: str | None = None) -> ResolveResult:
         return ResolveResult(
             ok=False, platform="douyin", id=post_id, canonical_url=canonical_url,
-            error=ErrorInfo(code=code, message=message, hint=hint if canonical_url else None),
+            error=ErrorInfo(code=code, message=message, hint=network_hint or (hint if canonical_url else None)),
         )
 
     try:
@@ -252,6 +264,8 @@ def resolve_douyin(
                 url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
                 client=http_client, resolver=resolver, user_agent=settings.user_agent,
                 allow_fake_ip=settings.allow_fake_ip,
+                trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+                proxy_url=settings.proxy_for("douyin"),
             )
             host = (urlsplit(url).hostname or "").removesuffix(".")
         if not any(matches_domain(host, domain) for domain in DOMAINS["douyin"]):
@@ -262,7 +276,7 @@ def resolve_douyin(
         kind, post_id = post_parts
         canonical_url = _canonical(kind, post_id)
     except UrlGuardError as exc:
-        return error(exc.code, exc.message)
+        return error(exc.code, exc.message, exc.hint)
 
     def attempt(cookie: Path | None) -> ResolveResult:
         try:
@@ -275,7 +289,7 @@ def resolve_douyin(
                 if status == 429:
                     return error("rate_limited", "The configured Douyin API is rate limiting requests.")
                 if status != 200 or not post:
-                    return error("upstream_error", "The configured Douyin API did not return usable post data.")
+                    return error("upstream_error", f"The configured Douyin API returned HTTP {status} without usable post data.")
             else:
                 status, html = _mobile_page(kind, post_id, settings, http_client, resolver, cookie is not None)
                 if status in {404, 410}:
@@ -283,15 +297,19 @@ def resolve_douyin(
                 if status == 429:
                     return error("rate_limited", "The Douyin mobile share page is rate limiting requests.")
                 if status >= 400 and status not in {401, 403}:
-                    return error("upstream_error", "The Douyin mobile share page returned an error.")
+                    return error("upstream_error", f"The Douyin mobile share page returned HTTP {status}.")
                 post = _mobile_post(html)
                 if not post:
                     if re.search(r"captcha|访问频繁|安全验证|人机验证", html, re.IGNORECASE):
                         return error("rate_limited", "The Douyin mobile share page presented a rate limit or challenge.")
                     return error("auth_required", "The Douyin mobile share page did not expose public post data.")
         except UrlGuardError as exc:
-            return error(exc.code, exc.message)
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            return error(exc.code, exc.message, exc.hint)
+        except (httpx.HTTPError, OSError) as exc:
+            err = classify_network_error(exc, label="Douyin", trust_env_proxy=settings.trust_env_proxy,
+                                         use_system_certs=settings.use_system_certs)
+            return error(err.code, err.message, err.hint)
+        except (httpx.InvalidURL, ValueError):
             return error("upstream_error", "Could not read usable data from the Douyin upstream.")
 
         if (returned_id := identifier(post.get("aweme_id"))) and returned_id != post_id:
@@ -314,6 +332,8 @@ def download_douyin_video(post: ResolveResult, directory: Path, settings: Settin
                 media.url, directory / "video", timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
                 headers={"User-Agent": MOBILE_USER_AGENT, "Referer": "https://www.douyin.com/"},
                 client=client, resolver=resolver, allow_fake_ip=settings.allow_fake_ip,
+                trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+                proxy_url=settings.proxy_for("douyin"),
             )
     if any(media.type == "image" for media in post.media_urls):
         raise UrlGuardError("invalid_input", "This Douyin post is an image note rather than a video.")

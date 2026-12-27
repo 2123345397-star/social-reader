@@ -24,7 +24,7 @@ def public_dns(_):
 def test_id_page_and_normalization(url, expected):
     def extract(url, options):
         assert url == expected and options["noplaylist"] and options["skip_download"]
-        assert options["http_headers"] == {"Referer": "https://www.bilibili.com/", "User-Agent": "test-reader"}
+        assert options["http_headers"] == {"Referer": "https://www.bilibili.com/"}
         assert "cookiesfrombrowser" not in options
         return {
             "title": "Sample", "uploader": "Reader", "uploader_id": "100", "upload_date": "20220102",

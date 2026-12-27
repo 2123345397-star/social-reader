@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from logging import CRITICAL, Logger
@@ -10,17 +11,28 @@ from yt_dlp.utils import DownloadError, ExtractorError
 from ..config import Settings
 from ..cookies import with_cookie_access
 from ..schemas import Author, ErrorInfo, MediaItem, Platform, ResolveResult
+from ..url_guard import classify_network_error, exception_chain, validate_proxy_url
 from ._fields import epoch_utc, http_url, identifier, integer, items, number, record, text
 
 Extract = Callable[[str, dict[str, Any]], dict[str, Any]]
 PRIVATE_LOGGER = Logger("social-reader.private", level=CRITICAL + 1)
 BILIBILI_REFERER = "https://www.bilibili.com/"
+BILIBILI_LIMIT_HINT = ("Bilibili frequently triggers HTTP 412 risk control on cloud/datacenter IPs. "
+                       "Try residential or alternate egress, or a local BYO cookie file on your own machine.")
+HTTP_STATUS = re.compile(r"(?:^|\bhttp(?:/\d(?:\.\d)?)?(?: error)?\s+|\bstatus(?: code)?\s*[:=]?\s*|\()"
+                         r"(401|403|404|410|412|429)\b", re.I)
 
 
 def options(settings: Settings, platform: Platform, cookie: Path | None = None) -> dict[str, Any]:
-    headers = {"User-Agent": settings.user_agent} if platform == "bilibili" else {}
-    if platform == "bilibili":
-        headers["Referer"] = BILIBILI_REFERER
+    # Let yt-dlp send its native browser User-Agent to Bilibili instead of a custom bot UA.
+    headers = {"Referer": BILIBILI_REFERER} if platform == "bilibili" else {}
+    explicit_proxy = settings.proxy_for(platform)
+    if explicit_proxy:
+        proxy_opts = {"proxy": validate_proxy_url(explicit_proxy, ("http", "https", "socks5", "socks5h"))}
+    elif settings.trust_env_proxy:
+        proxy_opts = {}
+    else:
+        proxy_opts = {"proxy": ""}
     return {
         **({"cookiefile": str(cookie)} if cookie else {}),
         "logger": PRIVATE_LOGGER,
@@ -31,6 +43,8 @@ def options(settings: Settings, platform: Platform, cookie: Path | None = None) 
         "noplaylist": True,
         "socket_timeout": settings.timeout_sec,
         "nocheckcertificate": False,
+        **({"compat_opts": {"no-certifi"}} if settings.use_system_certs else {}),
+        **proxy_opts,
         "cachedir": False,
         "http_headers": headers,
     }
@@ -41,14 +55,31 @@ def extract_info(url: str, options: dict[str, Any]) -> dict[str, Any]:
         return record(ydl.extract_info(url, download=False))
 
 
-def access_error(exc: Exception, platform: Platform) -> ErrorInfo:
-    reason = str(exc).lower()
+def access_error(exc: Exception, platform: Platform, settings: Settings | None = None) -> ErrorInfo:
     label = {"youtube": "YouTube", "bilibili": "Bilibili", "x": "X", "douyin": "Douyin"}.get(
         platform, "The platform",
     )
-    if any(term in reason for term in ("429", "too many requests", "rate limit", "412", "risk control")):
-        return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests.")
-    if any(term in reason for term in ("sign in", "sign-in", "login", "log in", "private", "401", "403", "blocked", "cookies", "members-only")):
+    settings = settings or Settings()
+    failure = classify_network_error(exc, label=label, trust_env_proxy=settings.trust_env_proxy,
+                                     use_system_certs=settings.use_system_certs)
+    if failure.code in {"dns_error", "tls_error"}:
+        return failure
+    causes = list(exception_chain(exc))
+    reason = " ".join(str(cause) for cause in causes).lower()
+    statuses = {value for cause in causes for value in (getattr(cause, "status", None), getattr(cause, "code", None),
+                                                        getattr(getattr(cause, "response", None), "status_code", None))
+                if isinstance(value, int)}
+    if not statuses:
+        statuses = {int(match[1]) for cause in causes for match in HTTP_STATUS.finditer(str(cause))}
+    risk_control = platform == "bilibili" and (
+        statuses & {412, -352} or re.search(r"precondition failed|(?<!\w)-352\b|\(352\)|风控|v_voucher|risk control", reason)
+    )
+    if risk_control or 429 in statuses or "too many requests" in reason or "rate limit" in reason:
+        return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests.",
+                         hint=BILIBILI_LIMIT_HINT if platform == "bilibili" else None)
+    if statuses & {401, 403} or any(term in reason for term in (
+        "sign in", "sign-in", "login", "log in", "private", "blocked", "cookies", "members-only",
+    )):
         message = (
             f"{label} requires sign-in to access subtitles for this video."
             if "subtitle" in reason else f"{label} denied public access to this video."
@@ -57,9 +88,9 @@ def access_error(exc: Exception, platform: Platform) -> ErrorInfo:
             code="auth_required", message=message,
             hint="YouTube often blocks datacenter IPs. Residential connections work best." if platform == "youtube" else None,
         )
-    if any(term in reason for term in ("404", "410", "not found", "unavailable", "does not exist", "removed", "deleted")):
+    if statuses & {404, 410} or any(term in reason for term in ("not found", "unavailable", "does not exist", "removed", "deleted")):
         return ErrorInfo(code="not_found", message=f"{label} could not find this video.")
-    return ErrorInfo(code="upstream_error", message=f"Could not read usable video data from {label}.")
+    return failure
 
 
 def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str) -> ResolveResult:
@@ -140,7 +171,7 @@ def resolve_metadata(result: ResolveResult, settings: Settings, extractor: Extra
                 return normalize(info, result.platform, result.id, result.canonical_url)
             result.error = ErrorInfo(code="upstream_error", message="The platform returned no video metadata.")
         except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-            result.error = access_error(exc, result.platform)
+            result.error = access_error(exc, result.platform, settings)
         return result
 
     return with_cookie_access(result.platform, settings, use_byo_cookie, result, attempt)

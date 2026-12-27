@@ -9,8 +9,9 @@ import httpx
 from ..config import Settings
 from ..cookies import cookie_header_for
 from ..schemas import ErrorInfo, Platform, TranscriptResult, TranscriptSegment
-from ..url_guard import REDIRECT_STATUSES, Resolver, UrlGuardError, guarded_stream, validate_url
+from ..url_guard import REDIRECT_STATUSES, Resolver, UrlGuardError, classify_network_error, guarded_stream, validate_url
 from ._fields import items, number, record, text
+from ._ytdlp import BILIBILI_LIMIT_HINT
 
 DEFAULT_LANGUAGES = ("en", "zh-Hans", "zh-CN", "zh-Hant", "zh")
 SUBTITLE_LIMIT = 4 * 1024 * 1024
@@ -67,6 +68,7 @@ def _json3_cue(event: dict) -> tuple[float | None, float | None, str]:
 def _download(
     url: str, settings: Settings, domains: tuple[str, ...], headers: dict[str, str],
     client: httpx.Client | None, resolver: Resolver | None, cookie_platform: Platform | None,
+    proxy_url: str | None = None,
 ) -> bytes:
     for _ in range(settings.max_redirects + 1):
         hop_headers = {**headers, "Accept-Encoding": "identity"}
@@ -75,6 +77,8 @@ def _download(
         with guarded_stream(
             "GET", url, timeout=settings.timeout_sec, domains=domains, client=client, resolver=resolver,
             headers=hop_headers, allow_fake_ip=settings.allow_fake_ip,
+            trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
+            proxy_url=proxy_url,
         ) as response:
             location = response.headers.get("Location")
             if response.status_code in REDIRECT_STATUSES and location:
@@ -136,7 +140,8 @@ def read_tracks(
                     continue
                 if downloader is None:
                     raw = _download(url, settings, domains, headers, client, resolver,
-                                    result.platform if use_cookie else None)
+                                    result.platform if use_cookie else None,
+                                    proxy_url=settings.proxy_for(result.platform))
                 else:
                     validate_url(url, domains=domains, resolver=resolver, allow_fake_ip=settings.allow_fake_ip)
                     raw = downloader(url, settings.timeout_sec)
@@ -145,15 +150,20 @@ def read_tracks(
             if segments := transcript_segments(raw, track["ext"]):
                 return fill_transcript(result, language, segments)
         except UrlGuardError as exc:
-            error = ErrorInfo(code=exc.code, message=exc.message)
+            error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            if status in {401, 403, 429}:
-                error = ErrorInfo(code="rate_limited" if status == 429 else "auth_required",
-                                  message="The platform denied the subtitle request.")
+            if status in {401, 403, 412, 429}:
+                limited = status in {412, 429}
+                error = ErrorInfo(code="rate_limited" if limited else "auth_required",
+                                  message=f"The platform denied the subtitle request (HTTP {status}).",
+                                  hint=BILIBILI_LIMIT_HINT if limited and result.platform == "bilibili" else None)
             else:
-                result.warnings.append(f"Could not read the {language} subtitle track.")
-        except (httpx.HTTPError, OSError, ValueError):
+                error = ErrorInfo(code="upstream_error", message=f"The subtitle request returned HTTP {status}.")
+        except (httpx.HTTPError, OSError) as exc:
+            error = classify_network_error(exc, label="subtitle", trust_env_proxy=settings.trust_env_proxy,
+                                           use_system_certs=settings.use_system_certs)
+        except ValueError:
             result.warnings.append(f"Could not read the {language} subtitle track.")
     result.ok = False
     result.error = error

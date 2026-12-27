@@ -32,6 +32,9 @@ In Antigravity, Claude Code, or Codex, use the `social-reader` MCP tools in a **
 
 ## Error handling and security boundaries
 
+- On `dns_error`, relay the resolver hint. A VM that requires its trusted egress proxy may need `SOCIAL_READER_TRUST_ENV_PROXY=1`.
+- On `tls_error`, relay the CA hint. Check `SOCIAL_READER_USE_SYSTEM_CERTS=1` and the exported `SSL_CERT_FILE` path. Keep certificate verification enabled.
+- On `ssrf_blocked` with a Fake-IP hint, relay it only for a trusted TUN or transparent-proxy VM using `198.18.0.0/15`.
 - On `auth_required` or `rate_limited`, report the restriction and pass on its hint (`DOUYIN_API_BASE_URL`, YouTube residential IP note, or `SOCIAL_READER_<PLATFORM>_COOKIES_FILE` for optional local Netscape `cookies.txt` exports). Pass `use_byo_cookie=true` only when the user explicitly requests authenticated access (such as higher Bilibili resolutions or login-gated Bilibili subtitles).
 - On `ffmpeg_unavailable`, relay the local FFmpeg installation or `SOCIAL_READER_FFMPEG_PATH` hint.
 - In shell-only or cloud VM environments where MCP is unavailable, invoke the bundled CLI directly (`social-reader resolve "<url>"`, `social-reader transcript "<url>"`, `social-reader keyframes "<url>" --contact-sheet`, `social-reader audio "<url>"`).

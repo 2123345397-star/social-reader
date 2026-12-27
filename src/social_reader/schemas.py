@@ -13,6 +13,8 @@ ErrorCode = Literal[
     "auth_required",
     "rate_limited",
     "upstream_error",
+    "dns_error",
+    "tls_error",
     "not_implemented_phase",
     "no_transcript",
     "asr_unavailable",

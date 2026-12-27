@@ -184,7 +184,7 @@ def test_fake_ip_is_blocked_by_default_with_hint_and_opt_in_still_blocks_private
     with pytest.raises(UrlGuardError) as raised:
         validate_url("https://www.iesdouyin.com/share/video/123/", resolver=lambda _: ["198.18.0.98"])
     assert raised.value.code == "ssrf_blocked"
-    assert "SOCIAL_READER_ALLOW_FAKE_IP=1" in raised.value.message
+    assert "SOCIAL_READER_ALLOW_FAKE_IP=1" in raised.value.hint
 
     assert validate_url(
         "https://www.iesdouyin.com/share/video/123/",
