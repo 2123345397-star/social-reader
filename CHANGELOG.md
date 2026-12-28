@@ -2,6 +2,12 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.11] - 2026-12-28
+
+### Fixed
+- **Whisper tail repetition hallucination truncation & confidence downgrade (`transcript.py`)**: Added consecutive single-character and short n-gram (1–4 chars / 1–3 words, `>= 6` repeats) detection in `_segments()` to truncate hallucinated repetition tails while preserving earlier valid speech, mark `asr_metrics.repetition_detected = True`, downgrade `model_confidence`/`quality` to `low`, and emit a clear warning.
+- **Silence cached Douyin `resolve` progress noise (`keyframes.py`)**: Checked `has_cached_lookup("post", url, settings, "douyin")` before `resolve_douyin` inside `_remote_media` so warm cache hits no longer emit redundant `resolve start`/`resolve done 0ms` lines during `download`.
+
 ## [0.2.10] - 2026-12-28
 
 ### Fixed

@@ -113,7 +113,10 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
 
             def download():
                 if platform == "douyin" and not (asr_download and downloader):
-                    with measure(result, "resolve_ms"):
+                    dy_cached = (cookie is None and client is None and resolver is None
+                                 and douyin_resolver is None
+                                 and has_cached_lookup("post", url, settings, "douyin"))
+                    with measure(result, "resolve_ms", emit_progress=not dy_cached):
                         post = (douyin_resolver or resolve_douyin)(
                             url, settings=settings, http_client=client, resolver=resolver, use_byo_cookie=cookie is not None,
                         )

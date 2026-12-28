@@ -302,7 +302,26 @@ def _asr_error(exc, result, settings):
                      hint=hint)
 
 
-def _segments(items):
+_REPEAT_CHAR_RE = re.compile(r"([^\s，。,.!！?？]{1,4})(?:[\s，,、]*\1){5,}")
+_REPEAT_WORD_RE = re.compile(r"\b(\w+(?:\s+\w+){0,2})(?:[\s,.;:!?]+\1){5,}\b", re.I)
+
+
+def _trim_repetition(caption: str) -> tuple[str, bool]:
+    for pattern in (_REPEAT_WORD_RE, _REPEAT_CHAR_RE):
+        match = pattern.search(caption)
+        if match:
+            prefix = caption[:match.start()].rstrip(" ，,、;；")
+            unit = match.group(1).strip()
+            if not prefix:
+                return "", True
+            # Keep one occurrence of a short CJK token if the prefix leads directly into it (e.g. "碗中放鸡 鸡 鸡...").
+            if pattern is _REPEAT_CHAR_RE and len(unit) <= 2 and not prefix.endswith(unit):
+                return f"{prefix}{unit}".strip(), True
+            return prefix.strip(), True
+    return caption, False
+
+
+def _segments(items, *, flags: dict | None = None):
     for item in items:
         if ((getattr(item, "compression_ratio", None) or 0) > 2.4
                 or ((getattr(item, "no_speech_prob", None) or 0) >= 0.85
@@ -310,8 +329,12 @@ def _segments(items):
             continue
         start = number(getattr(item, "start_sec", getattr(item, "start", None)))
         if start is not None and (caption := text(item.text)):
-            yield TranscriptSegment(start_sec=start, end_sec=getattr(item, "end_sec", getattr(item, "end", None)),
-                                    text=caption)
+            cleaned, repeated = _trim_repetition(caption)
+            if repeated and flags is not None:
+                flags["repetition_detected"] = True
+            if cleaned:
+                yield TranscriptSegment(start_sec=start, end_sec=getattr(item, "end_sec", getattr(item, "end", None)),
+                                        text=cleaned)
 
 
 @_native_stdout_to_stderr()
@@ -382,14 +405,16 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                             logprobs.append(float(lp))
                         if isinstance(nsp := getattr(raw_item, "no_speech_prob", None), (int, float)):
                             no_speech_probs.append(float(nsp))
-                    segments = list(_segments(raw_items))
+                    rep_flags: dict[str, bool] = {}
+                    segments = list(_segments(raw_items, flags=rep_flags))
                 dur = result.media_duration_sec or result.duration_sec
                 t_ms = result.timings_ms.get("transcribe_ms", 0)
                 avg_lp = round(sum(logprobs) / len(logprobs), 3) if logprobs else None
                 avg_nsp = round(sum(no_speech_probs) / len(no_speech_probs), 3) if no_speech_probs else None
                 covered = sum(max(0.0, (seg.end_sec - seg.start_sec)) for seg in segments if seg.end_sec is not None)
+                rep_detected = bool(rep_flags.get("repetition_detected"))
                 quality = ("none" if not segments else
-                           "low" if avg_lp is None or avg_lp < -0.7 else
+                           "low" if rep_detected or avg_lp is None or avg_lp < -0.7 else
                            "medium" if avg_lp < -0.4 else "high")
                 result.asr_metrics = {
                     "model": settings.asr_model,
@@ -404,13 +429,18 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                     "rtf": round((t_ms / 1000.0) / dur, 3) if dur and dur > 0 else None,
                     "avg_logprob": avg_lp,
                     "avg_no_speech_prob": avg_nsp,
+                    "repetition_detected": rep_detected,
                     "model_confidence": quality,
                     "quality": quality,
                     "confidence_note": "avg_logprob reflects internal model confidence, not transcription accuracy.",
                     **({"model_hint": "tiny model prioritizes speed and may misrecognize domain terms; use --asr-model base or small for higher accuracy."}
                        if settings.asr_model == "tiny" else {}),
                 }
-                if quality == "low":
+                if rep_detected:
+                    result.warnings.append(
+                        "Whisper repetition hallucination detected and truncated; model confidence downgraded to low."
+                    )
+                elif quality == "low":
                     result.warnings.append(
                         f"Local ASR model confidence is low (model={settings.asr_model}, avg_logprob={avg_lp}); "
                         "consider --asr-model base/small or cross-checking on-screen OCR."

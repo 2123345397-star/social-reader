@@ -930,3 +930,51 @@ def test_subtitle_timeout_timings_preserved_and_rate_limit_skip_reason(monkeypat
     assert cli.main(["read", url, "--asr"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["stages"]["asr"] == "skipped_due_to_rate_limit"
+
+
+def test_whisper_tail_repetition_truncated_and_downgraded(monkeypatch, tmp_path):
+    class Samples(list):
+        min = max = lambda self: 0.2
+
+    class RepModel:
+        def __init__(self, *a, **kw):
+            pass
+
+        def transcribe(self, *a, **kw):
+            text_val = "碗中放鸡 " + " ".join(["鸡"] * 31)
+            return [NS(start=0.0, end=8.0, text=text_val, avg_logprob=-0.2, no_speech_prob=0.05, compression_ratio=1.8)], NS(language="zh")
+
+    transcript.clear_asr_model_cache()
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=RepModel))
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", NS(VadOptions=NS, get_speech_timestamps=lambda *a: [{"start": 0, "end": 16000}]))
+    monkeypatch.setattr(transcript, "_decode_audio", lambda *_: Samples([1] * 32000))
+    clip = tmp_path / "rep.mp4"
+    clip.write_bytes(b"audio")
+    res = transcript.get_transcript(str(clip), allow_local_asr=True)
+    transcript.clear_asr_model_cache()
+    assert res.ok and res.full_text == "碗中放鸡"
+    assert res.asr_metrics["repetition_detected"] is True
+    assert res.asr_metrics["model_confidence"] == "low" and res.asr_metrics["quality"] == "low"
+    assert any("repetition hallucination" in w.lower() for w in res.warnings)
+
+
+def test_douyin_cached_resolve_silences_progress_noise(monkeypatch, tmp_path, capsys):
+    url = "https://www.douyin.com/video/123"
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    post = ResolveResult(platform="douyin", id="123", canonical_url=url, media_urls=[{"type": "video", "url": URL}])
+    settings = Settings()
+    _media_cache.remember_lookup("post", url, settings, "douyin", post)
+    monkeypatch.setattr(keyframes, "resolve_douyin", lambda *a, **kw: post)
+
+    def fake_dl(p, directory, *args):
+        out = directory / "video"
+        out.write_bytes(b"video")
+        return out
+
+    monkeypatch.setattr(keyframes, "download_douyin_video", fake_dl)
+    with _deadline.budget(10.0, progress=True):
+        res = keyframes._remote_media(KeyframeResult(ok=False, platform="douyin", canonical_url=url),
+                                      settings, False, None, None, None, "frames", lambda p: KeyframeResult(ok=True, platform="douyin"))
+    err = capsys.readouterr().err
+    assert res.ok and "resolve start" not in err
