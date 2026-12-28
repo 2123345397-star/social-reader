@@ -537,7 +537,8 @@ def test_x_muxed_mp4_reused_when_vcodec_missing(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="x", id="20", canonical_url=url))
     monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=None))
     monkeypatch.setattr(transcript, "_decode_audio", lambda *_: [])
-    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name if name != "ffprobe" else None)
+    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name)
+    monkeypatch.setattr(keyframes, "_probe_stream_kind", lambda *_: None)
     monkeypatch.setattr(keyframes, "_duration", lambda *_: 5)
     jpeg = b"\xff\xd8\xff\xc2\x00\x0b\x08\x00\x78\x00\xf0\x01\x01\x11\x00\xff\xd9"
     monkeypatch.setattr(keyframes, "_extract", lambda *a: a[2].write_bytes(jpeg))
