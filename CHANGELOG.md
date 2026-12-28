@@ -2,6 +2,14 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.2] - 2026-12-27
+
+### Fixed
+- **Contact-sheet composition with odd tile widths (`keyframes.py`)**: Rounded `tile_w` down to an even pixel width (`tile_w -= tile_w % 2`) and added `force_divisible_by=2` to the FFmpeg `scale` filter in `_compose_sheet`, fixing FFmpeg 9.1 `pad` failures (`Padded dimensions cannot be smaller than input dimensions`) when using the default `count=6, max_width=1024` (`cols=3`, `tile_w=341`) or other odd-tile combinations. Added unit and real-FFmpeg regression tests.
+
+### Added
+- **Homepage demo showcase**: Embedded `assets/demo.gif` in `README.md` highlighting all 4 platforms (Douyin, X/Twitter, Bilibili, YouTube), speech transcripts, token-saving contact sheets, and audio A/V sync.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added

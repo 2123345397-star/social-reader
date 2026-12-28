@@ -177,6 +177,37 @@ def test_real_local_ffmpeg(tmp_path):
     assert [f.timestamp_sec for f in sheet.frames] == [0.55, 0.85, 1.15, 1.45]
     assert len(list(sheet_dir.iterdir())) == 1
 
+    # Regression: default count=6 & max_width=1024 yields cols=3 (1024 // 3 = 341, odd);
+    # pad on yuvj420p requires even tile_w/tile_h.
+    default_sheet_dir = tmp_path / "sheet_default"
+    default_sheet = extract_keyframes(
+        str(source), count=6, max_width=1024, contact_sheet=True,
+        output_dir=str(default_sheet_dir), settings=Settings(),
+    )
+    assert default_sheet.ok, default_sheet
+    assert default_sheet.contact_sheet_path and Path(default_sheet.contact_sheet_path).is_file()
+    assert len(default_sheet.frames) == 6 and len(list(default_sheet_dir.iterdir())) == 1
+    assert default_sheet.frames[0].width % 2 == 0 and default_sheet.frames[0].height % 2 == 0
+
+
+def test_compose_sheet_uses_even_tile_dimensions(tmp_path, monkeypatch):
+    frames = []
+    for i in range(1, 7):
+        frame = tmp_path / f"frame-{i:02d}.jpg"
+        frame.write_bytes(JPEG)
+        frames.append(frame)
+
+    captured = []
+
+    def fake_run(args, timeout, cwd=None):
+        captured.append(args)
+
+    monkeypatch.setattr(keyframes, "_run", fake_run)
+    keyframes._compose_sheet("ffmpeg", frames, tmp_path / "sheet.jpg", 1024, 30.0)
+    vf = captured[0][captured[0].index("-vf") + 1]
+    assert "scale=340:170:force_original_aspect_ratio=decrease:force_divisible_by=2," in vf
+    assert "pad=340:170:(ow-iw)/2:(oh-ih)/2:black," in vf
+
 
 def test_time_window_validation_and_contact_sheet_offline(tmp_path, installed_binaries):
     source = tmp_path / "local.mp4"

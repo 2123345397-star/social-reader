@@ -1,6 +1,6 @@
 [project]
 name = "social-reader"
-version = "0.2.1"
+version = "0.2.2"
 description = "Read public social media posts, transcripts, keyframes, and audio A/V sync via MCP and CLI"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -45,3 +45,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/social_reader"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["assets/demo.gif", "promo_videos"]

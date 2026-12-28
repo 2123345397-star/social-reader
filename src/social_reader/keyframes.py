@@ -113,6 +113,7 @@ def _compose_sheet(ffmpeg: str, frames: list[Path], output: Path, max_width: int
     cols = math.ceil(math.sqrt(n))
     rows = math.ceil(n / cols)
     tile_w = max(160, min(max_width // cols, 480))
+    tile_w -= tile_w % 2
     first_size = _jpeg_size(frames[0])
     if first_size and first_size[0] > 0 and first_size[1] > 0:
         tile_h = max(90, int(round(tile_w * first_size[1] / first_size[0])))
@@ -126,7 +127,7 @@ def _compose_sheet(ffmpeg: str, frames: list[Path], output: Path, max_width: int
         if src != dst:
             src.rename(dst)
     vf = (
-        f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+        f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
         f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black,"
         f"tile={cols}x{rows}:padding=4:margin=4"
     )
