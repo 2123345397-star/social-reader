@@ -387,7 +387,16 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
         with measure(result, "extract_ms"):
             if result.duration_sec:
                 window_start = start_sec or 0.0
-                window_end = min(end_sec, result.duration_sec) if end_sec is not None else result.duration_sec
+                effective_duration = result.duration_sec
+                if (
+                    end_sec is None
+                    and result.platform == "douyin"
+                    and result.metadata_duration_sec is not None
+                    and math.isfinite(result.metadata_duration_sec)
+                    and 0 < result.metadata_duration_sec < result.duration_sec - 1.0
+                ):
+                    effective_duration = result.metadata_duration_sec
+                window_end = min(end_sec, result.duration_sec) if end_sec is not None else effective_duration
                 if window_end <= window_start:
                     raise UrlGuardError("invalid_input", "end_sec must be greater than start_sec.")
                 slot = (window_end - window_start) / count

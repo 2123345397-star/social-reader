@@ -201,6 +201,7 @@ def _doctor(settings):
         configured_search.append(f"api:{settings.search_api_provider}")
     search_info = {
         "configured_providers": configured_search,
+        "last_status_scope": "current_process",
         "provider_order": {
             "douyin": _search_provider_chain("auto", "douyin", settings),
             "x": _search_provider_chain("auto", "x", settings),
@@ -224,6 +225,9 @@ def _doctor(settings):
             "ddg": {"configured": True, "public_fallback": True, "last_status": last_search.get("ddg")},
             "bing": {"configured": True, "public_fallback": True, "last_status": last_search.get("bing")},
         },
+        "douyin_sug_note": (
+            "Unauthenticated Douyin --expand-sug often returns empty suggestions from cloud IPs; main search continues normally."
+        ),
         "recommendation": (
             None if configured_search else
             "Only public ddg/bing fallbacks are active (often challenged in cloud VMs). "
@@ -316,7 +320,8 @@ def _execute(args):
         blocked = post.error and post.error.code in {"ssrf_blocked", "tls_error", "auth_required", "rate_limited", "not_found"}
         speech = None if args.no_transcript or blocked else _call(args, "transcript", lambda: _speech(args, source), timings)
         frames = None
-        if not blocked and (args.keyframes or (args.keyframes_on_no_speech and speech is not None and not speech.ok)):
+        want_keyframes = bool(args.keyframes or args.ocr or (args.keyframes_on_no_speech and speech is not None and not speech.ok))
+        if not blocked and want_keyframes:
             frames = _call(args, "keyframes", lambda: _frames(args, source), timings)
         timings.setdefault("transcript_ms", 0)
         timings.setdefault("keyframes_ms", 0)
@@ -412,6 +417,11 @@ def _read_result(args, post, speech, frames, timings):
         quality_summary["review_hint"] = (
             "Transcript came from low-confidence or fast tiny ASR; consider re-running with --asr-model base/small or inspecting keyframes."
         )
+    if transcript and speech.source == "local_asr":
+        quality_summary["transcript_accuracy_note"] = (
+            "Local ASR confidence reflects model certainty, not guaranteed factual/terminology accuracy; "
+            "re-run with --asr-model base/small or verify technical terms when precision is critical."
+        )
     return ReadResult(ok=ok, resolve=post, transcript=speech, keyframes=frames, content_read=content,
                       partial_success=ok and (any(not item.ok for item in items) or stages["ocr"] == "unavailable" or low_conf_asr),
                       content_status=kind, transcript_quality=tr_quality, transcript_confidence=tr_quality,
@@ -439,7 +449,7 @@ def _speech(args, source):
         languages=args.languages,
         allow_local_asr=args.asr,
         **({"prefer_muxed": True} if args.command == "read" and args.asr and
-           (args.keyframes or args.keyframes_on_no_speech) else {}),
+           (args.keyframes or args.ocr or args.keyframes_on_no_speech) else {}),
         **({"asr_model": chosen_model} if chosen_model is not None else {}),
         use_byo_cookie=args.byo_cookie, settings=args.settings,
     )

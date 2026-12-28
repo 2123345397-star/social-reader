@@ -2,6 +2,22 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.3.3] - 2026-12-28
+
+### Fixed
+- **P0: Concurrent `--resolve` preserves hits completed before deadline (`search/pipeline.py`)**: Replaced submission-order `future.result(timeout=rem)` waiting with `concurrent.futures.wait(..., timeout=rem)` so a slow first candidate never clobbers faster completed hits before the deadline; only truly pending futures are marked `timeout` and cancelled.
+- **P0: `--video-only` / `--media-type` over-collection & batched backfill (`search/pipeline.py`)**: Treated `limit` as the final returned count rather than pre-resolve truncation; over-collects candidates (`candidate_cap`) and resolves in bounded batches, backfilling past text-only or irrelevant hits (and across fallback providers when needed) within budget.
+- **P1: Weak genre tokens, exact `@handle` matching, anchored `--expand-sug`, and post-resolve relevance re-evaluation (`search/pipeline.py`)**:
+  - Separated generic genre words (`video`, `视频`, `教程`, etc.) from core entity tokens so matching only a genre word yields `low` (`weak_genre_token_only`).
+  - Replaced substring `@handle` matching with exact URL author path and standalone mention boundaries so `@NASA` never matches `@NASAFake`.
+  - Constrained `_select_expansions` strictly to suggestions anchored to original query core entities so unrelated `sug` terms are never executed.
+  - Re-evaluated relevance after `--resolve` using verified `title`, `text_content`, `author`, and `tags`, dropping unrelated hits and backfilling.
+- **P1: Bing RSS redirect unwrapping & `read --ocr` auto-keyframes (`search/providers.py`, `cli.py`)**: Decoded `bing.com/ck/a` (`u=a1...` base64url) and `/alink/` redirect URLs before normalization; auto-enabled keyframes (and `prefer_muxed=True` with `--asr`) when `read` is invoked with `--ocr` without `--keyframes`.
+- **P2: Granular normalization diagnostics, `doctor --cloud` notes, Douyin outro cap & ASR accuracy note (`schemas.py`, `search/pipeline.py`, `cli.py`, `keyframes.py`)**:
+  - Added `filtered_invalid_url`, `filtered_wrong_platform`, `filtered_unsupported_path`, and `filtered_duplicate` counters to `ProviderAttempt` with clear zero-normalized and high-irrelevant warnings.
+  - Added `last_status_scope: "current_process"` and `douyin_sug_note` in `social-reader doctor`, and `transcript_accuracy_note` in `ReadResult.quality_summary` for local ASR.
+  - Capped Douyin keyframe/OCR sampling windows to `metadata_duration_sec` when `playwm` appends an outro watermark tail (`> 1s` longer than metadata duration).
+
 ## [0.3.2] - 2026-12-28
 
 ### Fixed

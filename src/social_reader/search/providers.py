@@ -3,6 +3,7 @@
 All outbound HTTP requests pass through url_guard.py SSRF checks with zero built-in cookies,
 zero reverse-engineered signatures, and strict deadline budgets.
 """
+import base64
 import html as _html
 import json
 import re
@@ -256,6 +257,32 @@ def search_ddg_html(
     return hits
 
 
+def _unwrap_bing_url(href: str) -> str:
+    href = _html.unescape(href).strip()
+    parts = urlsplit(href)
+    host = (parts.hostname or "").removesuffix(".").lower()
+    if host.endswith("bing.com") and (parts.path.startswith("/ck/") or parts.path.startswith("/alink/")):
+        qs = parse_qs(parts.query)
+        for key in ("u", "url"):
+            vals = qs.get(key)
+            if not vals or not vals[0]:
+                continue
+            raw_val = vals[0].strip()
+            if raw_val.startswith("a1") and len(raw_val) > 2:
+                b64 = raw_val[2:]
+                pad = "=" * (-len(b64) % 4)
+                try:
+                    decoded = base64.urlsafe_b64decode(b64 + pad).decode("utf-8", errors="strict").strip()
+                    if decoded.startswith(("http://", "https://")):
+                        return decoded
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            unquoted = unquote(raw_val).strip()
+            if unquoted.startswith(("http://", "https://")):
+                return unquoted
+    return href
+
+
 def search_bing_public(
     query: str, limit: int, settings: Settings, *,
     client: httpx.Client | None = None, resolver: Resolver | None = None,
@@ -276,7 +303,7 @@ def search_bing_public(
         raise UrlGuardError("upstream_error", "Bing RSS XML could not be parsed.") from exc
     hits: list[RawHit] = []
     for item in root.findall(".//item")[: max(limit * 3, 20)]:
-        link = (item.findtext("link") or "").strip()
+        link = _unwrap_bing_url(item.findtext("link") or "")
         if not link:
             continue
         hits.append(RawHit(

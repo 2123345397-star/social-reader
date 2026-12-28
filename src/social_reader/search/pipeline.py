@@ -1,7 +1,7 @@
 """Search normalization, relevance evaluation, fallback orchestration, and --resolve pipeline."""
 import re
 from collections.abc import Callable
-from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError, wait
 from contextvars import copy_context
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import perf_counter
@@ -43,12 +43,19 @@ from .providers import (
 
 DOUYIN_SEARCH_DOMAINS = ("douyin.com", "v.douyin.com", "iesdouyin.com")
 X_SEARCH_DOMAINS = ("x.com", "twitter.com")
-_AT_HANDLE_RE = re.compile(r"@([A-Za-z0-9_]{1,30})\b")
+_AT_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_]{1,30})(?![A-Za-z0-9_])")
 _LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _X_VIDEO_PATH_RE = re.compile(r"/status(?:es)?/[0-9]+/video/[0-9]+/?$", re.I)
 _X_PHOTO_PATH_RE = re.compile(r"/status(?:es)?/[0-9]+/photo/[0-9]+/?$", re.I)
 _QUERY_STOPWORDS = frozenset({"the", "and", "for", "with", "from", "site", "status", "http", "https", "www", "com"})
+_WEAK_GENRE_TOKENS = frozenset({
+    "video", "videos", "clip", "clips", "short", "shorts", "reel", "reels",
+    "photo", "photos", "image", "images", "pic", "pics", "post", "posts",
+    "tweet", "tweets", "thread", "news", "update", "official", "live",
+    "tutorial", "guide", "review", "demo", "vlog", "funny", "viral",
+    "视频", "短视频", "图文", "笔记", "教程", "攻略", "合集", "实拍", "评测", "测评", "分享", "推荐", "直播", "官方",
+})
 _WEB_PROVIDERS = frozenset({"ddg", "bing", "searxng", "api"})
 
 _status_lock = Lock()
@@ -63,6 +70,9 @@ def _record_provider_status(provider: str, attempt: ProviderAttempt) -> None:
             "duration_ms": attempt.duration_ms,
             "accepted_hits": attempt.accepted_hits,
             "filtered_irrelevant": attempt.filtered_irrelevant,
+            "filtered_invalid_url": attempt.filtered_invalid_url,
+            "filtered_wrong_platform": attempt.filtered_wrong_platform,
+            "filtered_unsupported_path": attempt.filtered_unsupported_path,
         }
 
 
@@ -71,68 +81,95 @@ def get_search_provider_statuses() -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in _provider_last_status.items()}
 
 
-def _extract_query_features(query: str) -> tuple[list[str], list[str], list[str], list[str]]:
-    """Extract handles, exact CJK entities, CJK bigrams, and Latin tokens."""
+def _extract_query_features(query: str) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """Extract handles, core CJK entities, CJK bigrams, core Latin tokens, and weak genre tokens."""
     cleaned = query.strip()
     handles = list(dict.fromkeys(m.casefold() for m in _AT_HANDLE_RE.findall(cleaned)))
-    latin: list[str] = []
+    handle_set = set(handles)
+    latin_core: list[str] = []
+    weak_tokens: list[str] = []
     seen_latin: set[str] = set()
+    seen_weak: set[str] = set()
     for tok in _LATIN_TOKEN_RE.findall(cleaned):
         low = tok.casefold()
-        if low not in _QUERY_STOPWORDS and low not in seen_latin:
+        if low in _QUERY_STOPWORDS or low in handle_set:
+            continue
+        if low in _WEAK_GENRE_TOKENS:
+            if low not in seen_weak:
+                seen_weak.add(low)
+                weak_tokens.append(low)
+            continue
+        if low not in seen_latin:
             seen_latin.add(low)
-            latin.append(low)
-    cjk_exact: list[str] = []
+            latin_core.append(low)
+    cjk_core: list[str] = []
     cjk_bigrams: list[str] = []
     seen_cjk: set[str] = set()
     seen_bg: set[str] = set()
     for run in _CJK_RUN_RE.findall(cleaned):
+        if run in _WEAK_GENRE_TOKENS:
+            if run not in seen_weak:
+                seen_weak.add(run)
+                weak_tokens.append(run)
+            continue
         if run not in seen_cjk:
             seen_cjk.add(run)
-            cjk_exact.append(run)
+            cjk_core.append(run)
         if len(run) > 2:
             for i in range(len(run) - 1):
                 bg = run[i : i + 2]
-                if bg not in seen_bg:
+                if bg not in _WEAK_GENRE_TOKENS and bg not in seen_bg:
                     seen_bg.add(bg)
                     cjk_bigrams.append(bg)
-    return handles, cjk_exact, cjk_bigrams, latin
+    return handles, cjk_core, cjk_bigrams, latin_core, weak_tokens
 
 
 def _extract_query_tokens(query: str) -> list[str]:
-    """Compatibility helper returning flat matching tokens."""
-    handles, cjk_exact, cjk_bigrams, latin = _extract_query_features(query)
-    return list(dict.fromkeys([*handles, *latin, *cjk_exact, *cjk_bigrams]))
+    """Compatibility helper returning flat core matching tokens."""
+    handles, cjk_core, cjk_bigrams, latin_core, weak_tokens = _extract_query_features(query)
+    core = list(dict.fromkeys([*handles, *latin_core, *cjk_core, *cjk_bigrams]))
+    return core if core else list(weak_tokens)
 
 
-def _assess_relevance(
-    hit: SearchHit,
+def _match_handle_exact(handle: str, url_part: str, text_haystack: str) -> bool:
+    """Match an exact X/Twitter @handle in URL author path or standalone mention/token."""
+    esc = re.escape(handle)
+    if re.search(rf"/{esc}/status(?:es)?/", url_part):
+        return True
+    if re.search(rf"(?<![a-z0-9_])@{esc}(?![a-z0-9_])", text_haystack):
+        return True
+    if len(handle) >= 3 and re.search(rf"(?<![a-z0-9_]){esc}(?![a-z0-9_])", text_haystack):
+        return True
+    return False
+
+
+def _assess_relevance_text(
+    text_parts: list[str],
+    url_part: str,
     original_query: str,
     applied_query: str | None = None,
 ) -> tuple[str, str]:
-    """Unified relevance evaluation across all providers.
-
-    Distinguishes @handles, exact CJK entities, Latin words, CJK bigrams, and
-    expanded queries without mechanically requiring every single token to match.
-    """
-    text_parts = [part for part in (hit.title, hit.snippet) if part and part.strip()]
-    url_part = (hit.canonical_url or "").casefold()
-    haystack = " ".join([*text_parts, url_part]).casefold()
-    handles, cjk_exact, cjk_bigrams, latin = _extract_query_features(original_query)
+    """Evaluate query relevance over text metadata and canonical URL."""
+    text_haystack = " ".join(text_parts).casefold()
+    url_low = url_part.casefold()
+    haystack = f"{text_haystack} {url_low}".strip()
+    handles, cjk_core, cjk_bigrams, latin_core, weak_tokens = _extract_query_features(original_query)
+    has_core = bool(handles or cjk_core or cjk_bigrams or latin_core)
 
     for handle in handles:
-        if f"/{handle}/" in url_part or f"@{handle}" in haystack or re.search(rf"\b{re.escape(handle)}\b", haystack):
+        if _match_handle_exact(handle, url_low, text_haystack):
             return "high", "handle_match"
 
     norm_q = " ".join(original_query.strip().split()).casefold()
-    if len(norm_q) >= 2 and norm_q in haystack:
-        return "high", "exact_query_match"
+    if len(norm_q) >= 2 and not handles and norm_q in haystack:
+        if has_core or norm_q not in _WEAK_GENRE_TOKENS:
+            return "high", "exact_query_match"
 
-    for ent in cjk_exact:
+    for ent in cjk_core:
         if ent in haystack:
             return "high", "cjk_entity_match"
 
-    for tok in latin:
+    for tok in latin_core:
         if re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", haystack) or (len(tok) >= 4 and tok in haystack):
             return "high", "latin_token_match"
 
@@ -140,17 +177,58 @@ def _assess_relevance(
         if bg in haystack:
             return "medium", "cjk_partial_match"
 
-    if applied_query and applied_query.casefold() != original_query.casefold():
-        exp_handles, exp_cjk, exp_bg, exp_latin = _extract_query_features(applied_query)
-        for tok in (*exp_handles, *exp_cjk, *exp_bg, *exp_latin):
-            if tok in haystack:
-                return "medium", "expanded_query_match"
+    if not has_core and weak_tokens:
+        for tok in weak_tokens:
+            if re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", haystack) or tok in haystack:
+                return "medium", "weak_genre_query_match"
+
+    # If original_query has core entities, matching only a weak genre word (e.g. "video") is NOT relevant.
+    if has_core and weak_tokens:
+        matched_weak = any(
+            re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", text_haystack) or tok in text_haystack
+            for tok in weak_tokens
+        )
+        if matched_weak and text_parts:
+            return "low", "weak_genre_token_only"
 
     if not text_parts:
         return "unverified", "no_text_metadata"
-    if not (handles or cjk_exact or cjk_bigrams or latin):
+    if not (has_core or weak_tokens):
         return "unverified", "no_matchable_query_tokens"
     return "low", "no_query_overlap"
+
+
+def _assess_relevance(
+    hit: SearchHit,
+    original_query: str,
+    applied_query: str | None = None,
+) -> tuple[str, str]:
+    text_parts = [part for part in (hit.title, hit.snippet) if part and part.strip()]
+    return _assess_relevance_text(text_parts, hit.canonical_url or "", original_query, applied_query)
+
+
+def _assess_post_resolve_relevance(
+    hit: SearchHit,
+    res: ResolveResult,
+    original_query: str,
+) -> tuple[str, str]:
+    """Re-evaluate relevance using verified resolved metadata (title, text, author, tags)."""
+    text_parts: list[str] = []
+    for part in (hit.title, hit.snippet, res.title, res.display_title, res.text_content):
+        if isinstance(part, str) and part.strip():
+            text_parts.append(part.strip())
+    if res.author:
+        if res.author.name and res.author.name.strip():
+            text_parts.append(res.author.name.strip())
+        if res.author.handle and res.author.handle.strip():
+            text_parts.append(f"@{res.author.handle.strip().lstrip('@')}")
+    if res.tags:
+        text_parts.extend(t.strip() for t in res.tags if isinstance(t, str) and t.strip())
+    url_part = res.canonical_url or hit.canonical_url or ""
+    rel, reason = _assess_relevance_text(text_parts, url_part, original_query, hit.applied_query)
+    if rel == "low" and reason == "no_query_overlap":
+        reason = "post_resolve_no_query_overlap"
+    return rel, reason
 
 
 def _infer_url_media_type(url: str, platform: SearchPlatform, kind: str | None = None) -> str:
@@ -178,58 +256,75 @@ def _resolved_media_type(res: ResolveResult) -> str:
     return "text"
 
 
-def normalize_hit(raw: RawHit, platform: SearchPlatform) -> SearchHit | None:
-    """Validate allowlisted platform URL, strip tracking params, and extract canonical URL + ID."""
+def _normalize_hit_with_reason(raw: RawHit, platform: SearchPlatform) -> tuple[SearchHit | None, str | None]:
+    """Validate allowlisted platform URL, strip tracking params, and return (SearchHit, rejection_reason)."""
     url = (raw.url or "").strip()
     if not url:
-        return None
+        return None, "invalid_url"
     allowed = DOUYIN_SEARCH_DOMAINS if platform == "douyin" else X_SEARCH_DOMAINS
     try:
         validate_url(url, resolve_dns=False, domains=allowed)
-    except UrlGuardError:
-        return None
+    except UrlGuardError as exc:
+        if exc.code == "unsupported_domain":
+            return None, "wrong_platform"
+        return None, "invalid_url"
     parts = urlsplit(url)
     host = (parts.hostname or "").removesuffix(".").lower()
     if platform == "douyin":
         if not any(matches_domain(host, d) for d in DOUYIN_SEARCH_DOMAINS):
-            return None
+            return None, "wrong_platform"
         if host == "v.douyin.com":
             clean_path = parts.path.rstrip("/")
             if not clean_path or clean_path == "/":
-                return None
+                return None, "unsupported_path"
             canonical = f"https://v.douyin.com{clean_path}/"
-            return SearchHit(
-                url=url, canonical_url=canonical, video_id=None,
-                title=raw.title, snippet=raw.snippet, source=raw.source,
-                media_type="unverified", media_verified=False,
+            return (
+                SearchHit(
+                    url=url, canonical_url=canonical, video_id=None,
+                    title=raw.title, snippet=raw.snippet, source=raw.source,
+                    media_type="unverified", media_verified=False,
+                ),
+                None,
             )
         post = douyin_post_parts(url)
         if post is None:
-            return None
+            return None, "unsupported_path"
         kind, video_id = post
         if not DOUYIN_POST_ID.fullmatch(video_id):
-            return None
-        return SearchHit(
-            url=url, canonical_url=douyin_canonical(kind, video_id), video_id=video_id,
-            title=raw.title, snippet=raw.snippet, source=raw.source,
-            media_type=_infer_url_media_type(url, "douyin", kind), media_verified=False,
+            return None, "unsupported_path"
+        return (
+            SearchHit(
+                url=url, canonical_url=douyin_canonical(kind, video_id), video_id=video_id,
+                title=raw.title, snippet=raw.snippet, source=raw.source,
+                media_type=_infer_url_media_type(url, "douyin", kind), media_verified=False,
+            ),
+            None,
         )
 
     if platform == "x":
         if not any(matches_domain(host, d) for d in X_SEARCH_DOMAINS):
-            return None
+            return None, "wrong_platform"
         match = X_STATUS_PATH.fullmatch(parts.path)
         if match is None:
-            return None
+            return None, "unsupported_path"
         handle, tweet_id = match.group("handle", "id")
         handle = handle if handle and handle.lower() != "i" else None
         canonical = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
-        return SearchHit(
-            url=url, canonical_url=canonical, video_id=tweet_id,
-            title=raw.title, snippet=raw.snippet, source=raw.source,
-            media_type=_infer_url_media_type(url, "x"), media_verified=False,
+        return (
+            SearchHit(
+                url=url, canonical_url=canonical, video_id=tweet_id,
+                title=raw.title, snippet=raw.snippet, source=raw.source,
+                media_type=_infer_url_media_type(url, "x"), media_verified=False,
+            ),
+            None,
         )
-    return None
+    return None, "wrong_platform"
+
+
+def normalize_hit(raw: RawHit, platform: SearchPlatform) -> SearchHit | None:
+    """Validate allowlisted platform URL, strip tracking params, and extract canonical URL + ID."""
+    hit, _ = _normalize_hit_with_reason(raw, platform)
+    return hit
 
 
 def _build_queries(platform: SearchPlatform, query: str, media_type: SearchMediaType = "any") -> list[str]:
@@ -242,7 +337,6 @@ def _build_queries(platform: SearchPlatform, query: str, media_type: SearchMedia
         if media_type != "video":
             qs.append(f"site:douyin.com/note {q}")
         return qs
-    # X/Twitter: support @handle shorthand cleanly alongside general keyword queries.
     m = _AT_HANDLE_RE.match(q)
     if m and q.startswith("@"):
         handle = m.group(1)
@@ -272,16 +366,30 @@ def _provider_chain(provider: SearchProvider, platform: SearchPlatform, settings
 
 
 def _select_expansions(original_query: str, suggestions: list[str], *, max_count: int = 2) -> list[str]:
+    """Select only suggestions anchored to the original query's core entity tokens."""
     orig_low = original_query.strip().casefold()
-    orig_tokens = set(_extract_query_tokens(original_query))
+    handles, cjk_core, cjk_bigrams, latin_core, _ = _extract_query_features(original_query)
+    core_tokens = set([*handles, *cjk_core, *cjk_bigrams, *latin_core])
     candidates = [s.strip() for s in suggestions if isinstance(s, str) and s.strip() and s.strip().casefold() != orig_low]
     deduped = list(dict.fromkeys(candidates))
-    if not orig_tokens:
-        return deduped[:max_count]
+    if not core_tokens:
+        return []
+
+    def is_anchored(sq: str) -> bool:
+        sq_low = sq.casefold()
+        if orig_low in sq_low:
+            return True
+        sq_handles, sq_cjk, sq_bg, sq_latin, _ = _extract_query_features(sq)
+        sq_core = set([*sq_handles, *sq_cjk, *sq_bg, *sq_latin])
+        if core_tokens & sq_core:
+            return True
+        return any(tok in sq_low for tok in (*cjk_core, *latin_core) if len(tok) >= 2)
+
+    anchored = [sq for sq in deduped if is_anchored(sq)]
     ranked = sorted(
-        deduped,
+        anchored,
         key=lambda sq: (
-            0 if (orig_low in sq.casefold() or bool(orig_tokens & set(_extract_query_tokens(sq)))) else 1,
+            0 if orig_low in sq.casefold() else 1,
             len(sq),
         ),
     )
@@ -294,9 +402,7 @@ def _matches_media_filter(hit: SearchHit, media_type: SearchMediaType, *, post_r
     if post_resolve:
         if hit.media_verified:
             return hit.media_type == media_type
-        # Keep unverified hits when resolve failed/timed out only if URL did not prove a conflicting type.
         return hit.media_type in (media_type, "unverified")
-    # Pre-resolve: drop URLs whose path already proves a conflicting media type (e.g. /note/ or /photo/ for video).
     return hit.media_type in (media_type, "unverified")
 
 
@@ -313,18 +419,63 @@ def _sort_key_for_hit(hit: SearchHit, media_type: SearchMediaType) -> tuple[int,
     return (media_rank, rel_rank)
 
 
+def _apply_future_result(
+    hit: SearchHit,
+    fut: Future,
+    original_query: str,
+) -> None:
+    try:
+        res = fut.result(timeout=0)
+    except (FutureTimeoutError, TimeoutError):
+        hit.resolve_status = "timeout"
+        hit.resolve_error_code = "timeout"
+        hit.resolve_error_message = "Timed out while resolving metadata."
+        return
+    except UrlGuardError as exc:
+        hit.resolve_status = "timeout" if exc.code == "timeout" else "failed"
+        hit.resolve_error_code = exc.code
+        hit.resolve_error_message = exc.message
+        return
+    except Exception as exc:
+        hit.resolve_status = "failed"
+        hit.resolve_error_code = "upstream_error"
+        hit.resolve_error_message = f"Resolve failed ({type(exc).__name__}): {_safe_reason(exc)}"
+        return
+
+    if isinstance(res, ResolveResult):
+        hit.resolved = res
+        if res.ok:
+            hit.resolve_status = "ok"
+            hit.media_type = _resolved_media_type(res)
+            hit.media_verified = True
+            rel, reason = _assess_post_resolve_relevance(hit, res, original_query)
+            hit.relevance = rel
+            hit.relevance_reason = reason
+        else:
+            err_code: ErrorCode = res.error.code if res.error else "upstream_error"
+            hit.resolve_status = "timeout" if err_code == "timeout" else "failed"
+            hit.resolve_error_code = err_code
+            hit.resolve_error_message = res.error.message if res.error else "Resolve failed."
+    else:
+        hit.resolve_status = "failed"
+        hit.resolve_error_code = "upstream_error"
+        hit.resolve_error_message = "Resolve returned an unexpected payload."
+
+
 def _enrich_hits(
     hits: list[SearchHit],
     platform: SearchPlatform,
     settings: Settings,
     *,
+    original_query: str,
     http_client: httpx.Client | None,
     resolver: Resolver | None,
     resolve_fn: Callable[[str], ResolveResult] | None,
 ) -> dict[str, int]:
-    """Resolve search hits concurrently with cooperative cancellation and daemon threads.
+    """Resolve search hits concurrently, preserving every hit completed before the deadline.
 
-    Never leaves non-daemon ThreadPoolExecutor workers blocking CLI exit on timeout.
+    Uses concurrent.futures.wait() so a slow first future never clobbers faster completed hits,
+    and daemon threads with cooperative cancellation so timeouts never hang CLI exit.
     """
     total = len(hits)
     workers = max(1, min(3, total))
@@ -373,42 +524,26 @@ def _enrich_hits(
         Thread(target=ctx.run, args=(run_one, hit, fut), daemon=True, name="sr-search-resolve").start()
         futures.append((hit, fut))
 
-    for hit, fut in futures:
+    if futures:
         try:
             rem = remaining()
-            res = fut.result(timeout=max(0.001, rem))
-        except (FutureTimeoutError, TimeoutError):
+        except (TimeoutError, UrlGuardError):
+            rem = 0.0
+        fut_to_hit = {fut: hit for hit, fut in futures}
+        done, pending = wait(list(fut_to_hit.keys()), timeout=max(0.0, rem))
+        if pending:
             cancelled.set()
-            hit.resolve_status = "timeout"
-            hit.resolve_error_code = "timeout"
-            hit.resolve_error_message = "Timed out while resolving metadata."
-            continue
-        except UrlGuardError as exc:
-            hit.resolve_status = "timeout" if exc.code == "timeout" else "failed"
-            hit.resolve_error_code = exc.code
-            hit.resolve_error_message = exc.message
-            continue
-        except Exception as exc:
-            hit.resolve_status = "failed"
-            hit.resolve_error_code = "upstream_error"
-            hit.resolve_error_message = f"Resolve failed ({type(exc).__name__}): {_safe_reason(exc)}"
-            continue
-
-        if isinstance(res, ResolveResult):
-            hit.resolved = res
-            if res.ok:
-                hit.resolve_status = "ok"
-                hit.media_type = _resolved_media_type(res)
-                hit.media_verified = True
+        for fut in done:
+            _apply_future_result(fut_to_hit[fut], fut, original_query)
+        for fut in pending:
+            hit = fut_to_hit[fut]
+            if fut.done():
+                _apply_future_result(hit, fut, original_query)
             else:
-                err_code: ErrorCode = res.error.code if res.error else "upstream_error"
-                hit.resolve_status = "timeout" if err_code == "timeout" else "failed"
-                hit.resolve_error_code = err_code
-                hit.resolve_error_message = res.error.message if res.error else "Resolve failed."
-        else:
-            hit.resolve_status = "failed"
-            hit.resolve_error_code = "upstream_error"
-            hit.resolve_error_message = "Resolve returned an unexpected payload."
+                fut.cancel()
+                hit.resolve_status = "timeout"
+                hit.resolve_error_code = "timeout"
+                hit.resolve_error_message = "Timed out while resolving metadata."
 
     cancelled.set()
     return {
@@ -462,6 +597,14 @@ def search_social(
     settings = settings or Settings.from_env()
     search_started = perf_counter()
 
+    # Over-collect candidates when --resolve will filter by media_type or post-resolve relevance.
+    if resolve and media_type != "any":
+        candidate_cap = min(25, max(limit * 3, limit + 4))
+    elif resolve:
+        candidate_cap = min(25, limit + 2)
+    else:
+        candidate_cap = limit
+
     # Optional Layer 3: query expansion via unauthenticated Douyin suggest (2-3s, soft-fail).
     if expand_sug:
         if platform == "douyin":
@@ -476,17 +619,17 @@ def search_social(
 
     def call_provider(name: str, q_str: str) -> list[RawHit]:
         if provider_fn is not None:
-            return provider_fn(name, q_str, limit)
+            return provider_fn(name, q_str, candidate_cap)
         if name == "sidecar":
-            return search_sidecar(platform, q_str, limit, settings, client=http_client, resolver=resolver)
+            return search_sidecar(platform, q_str, candidate_cap, settings, client=http_client, resolver=resolver)
         if name == "searxng":
-            return search_searxng(q_str, limit, settings, client=http_client, resolver=resolver)
+            return search_searxng(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
         if name == "api":
-            return search_api(q_str, limit, settings, client=http_client, resolver=resolver)
+            return search_api(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
         if name == "ddg":
-            return search_ddg_html(q_str, limit, settings, client=http_client, resolver=resolver)
+            return search_ddg_html(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
         if name == "bing":
-            return search_bing_public(q_str, limit, settings, client=http_client, resolver=resolver)
+            return search_bing_public(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
         raise UrlGuardError("invalid_input", f"Unknown search provider: {name}")
 
     chain = _provider_chain(provider, platform, settings)
@@ -499,13 +642,33 @@ def search_social(
     total_filtered_irrelevant = 0
     total_filtered_media = 0
 
-    def collect(raw_hits: list[RawHit], prov_name: str, attempt: ProviderAttempt, *, applied_q: str) -> int:
+    resolved_kept: list[SearchHit] = []
+    agg_summary = {"requested": 0, "succeeded": 0, "failed": 0, "timed_out": 0, "skipped": 0}
+    dropped_post_resolve_media = 0
+    dropped_post_resolve_irrelevant = 0
+    resolve_total_ms = 0
+
+    def collect(
+        raw_hits: list[RawHit],
+        prov_name: str,
+        attempt: ProviderAttempt,
+        *,
+        applied_q: str,
+        target_list: list[SearchHit],
+        cap: int,
+    ) -> int:
         nonlocal total_filtered_irrelevant, total_filtered_media
         attempt.raw_hits += len(raw_hits)
         added = 0
         for raw in raw_hits:
-            norm = normalize_hit(raw, platform)
+            norm, reject_reason = _normalize_hit_with_reason(raw, platform)
             if norm is None:
+                if reject_reason == "invalid_url":
+                    attempt.filtered_invalid_url += 1
+                elif reject_reason == "wrong_platform":
+                    attempt.filtered_wrong_platform += 1
+                else:
+                    attempt.filtered_unsupported_path += 1
                 continue
             attempt.normalized_hits += 1
             norm.applied_query = applied_q
@@ -526,20 +689,56 @@ def search_social(
                 continue
             dedup_key = norm.video_id or norm.canonical_url
             if dedup_key in seen_keys:
+                attempt.filtered_duplicate += 1
                 continue
             seen_keys.add(dedup_key)
-            hits.append(norm)
+            target_list.append(norm)
             attempt.accepted_hits += 1
             added += 1
-            if len(hits) >= limit:
+            if len(target_list) >= cap:
                 break
         return added
+
+    def resolve_and_backfill(batch_pool: list[SearchHit], prov_name: str) -> None:
+        nonlocal dropped_post_resolve_media, dropped_post_resolve_irrelevant, resolve_total_ms
+        if not batch_pool:
+            return
+        batch_pool.sort(key=lambda h: _sort_key_for_hit(h, media_type))
+        idx = 0
+        while idx < len(batch_pool) and len(resolved_kept) < limit:
+            try:
+                remaining()
+            except (TimeoutError, UrlGuardError):
+                break
+            needed = limit - len(resolved_kept)
+            # Resolve up to 3 candidates at a time (or needed + 1 when filtering media) to limit cost while backfilling.
+            step = max(1, min(3, needed + (1 if media_type != "any" else 0)))
+            chunk = batch_pool[idx : idx + step]
+            idx += step
+            t0 = perf_counter()
+            progress(f"resolve {len(chunk)} search hits start")
+            summary = _enrich_hits(
+                chunk, platform, settings,
+                original_query=result.query,
+                http_client=http_client, resolver=resolver, resolve_fn=resolve_fn,
+            )
+            resolve_total_ms += round((perf_counter() - t0) * 1000)
+            for k in agg_summary:
+                agg_summary[k] += summary[k]
+            for h in chunk:
+                if prov_name in _WEB_PROVIDERS and h.resolve_status == "ok" and h.relevance == "low":
+                    dropped_post_resolve_irrelevant += 1
+                    continue
+                if media_type != "any" and not _matches_media_filter(h, media_type, post_resolve=True):
+                    dropped_post_resolve_media += 1
+                    continue
+                resolved_kept.append(h)
 
     for prov in chain:
         try:
             remaining()
         except (TimeoutError, UrlGuardError):
-            if hits:
+            if hits or resolved_kept:
                 result.warnings.append("Search time budget expired; returning partial hits collected so far.")
                 break
             result.timings_ms["search_ms"] = round((perf_counter() - search_started) * 1000)
@@ -553,9 +752,12 @@ def search_social(
         prov_queries = [result.query] if prov == "sidecar" else queries
         prov_failed = False
         prov_added = 0
+        prov_candidates: list[SearchHit] = []
+        target_buf = prov_candidates if resolve else hits
+        target_cap = candidate_cap if resolve else limit
 
         for idx, q_str in enumerate(prov_queries):
-            if len(hits) >= limit:
+            if len(target_buf) >= target_cap:
                 break
             attempt.queries_run += 1
             try:
@@ -581,18 +783,18 @@ def search_social(
                 prov_failed = True
                 break
             if raw_hits:
-                added = collect(raw_hits, prov, attempt, applied_q=result.query)
+                added = collect(raw_hits, prov, attempt, applied_q=result.query, target_list=target_buf, cap=target_cap)
                 prov_added += added
                 if added > 0:
                     result.provider_used = result.provider_used or prov
-            if len(hits) >= limit or (idx == 0 and len(hits) >= max(3, limit // 2)):
+            if len(target_buf) >= target_cap or (not resolve and idx == 0 and len(target_buf) >= max(3, limit // 2)):
                 break
 
         # Query expansion runs even when the original query yielded 0 hits on a working provider.
-        if not prov_failed and expand_sug and result.expanded_queries and len(hits) < limit and prov != "sidecar":
+        if not prov_failed and expand_sug and result.expanded_queries and len(target_buf) < target_cap and prov != "sidecar":
             extras = _select_expansions(result.query, result.expanded_queries, max_count=2)
             for sq in extras:
-                if len(hits) >= limit:
+                if len(target_buf) >= target_cap:
                     break
                 try:
                     remaining()
@@ -607,7 +809,7 @@ def search_social(
                 except (UrlGuardError, TimeoutError):
                     break
                 if extra_raw:
-                    added = collect(extra_raw, prov, attempt, applied_q=sq)
+                    added = collect(extra_raw, prov, attempt, applied_q=sq, target_list=target_buf, cap=target_cap)
                     prov_added += added
                     if added > 0:
                         result.provider_used = result.provider_used or prov
@@ -616,8 +818,18 @@ def search_social(
         attempts.append(attempt)
         _record_provider_status(prov, attempt)
 
-        # Stop falling back once a provider has produced relevant (non-low) hits.
-        if not prov_failed and prov_added > 0:
+        if attempt.ok and attempt.raw_hits > 0 and attempt.normalized_hits == 0:
+            result.warnings.append(
+                f"Provider '{prov}' returned {attempt.raw_hits} raw result(s) but 0 passed {platform} URL normalization "
+                f"(wrong_platform={attempt.filtered_wrong_platform}, unsupported_path={attempt.filtered_unsupported_path}, "
+                f"invalid_url={attempt.filtered_invalid_url})."
+            )
+
+        if resolve and prov_candidates:
+            resolve_and_backfill(prov_candidates, prov)
+            if len(resolved_kept) >= limit:
+                break
+        elif not prov_failed and prov_added > 0:
             has_usable = any(h.relevance != "low" for h in hits)
             if has_usable or prov == "sidecar":
                 break
@@ -626,7 +838,11 @@ def search_social(
     result.timings_ms["search_ms"] = round((perf_counter() - search_started) * 1000)
 
     if total_filtered_irrelevant > 0:
-        if not hits:
+        high_irrelevant = any(
+            a.provider == "bing" and a.filtered_irrelevant >= 3 and a.accepted_hits == 0
+            for a in attempts
+        )
+        if not (resolved_kept if resolve else hits) or high_irrelevant:
             result.warnings.append(
                 f"Filtered {total_filtered_irrelevant} low_relevance result(s) that did not match the query. "
                 f"Configure SOCIAL_READER_SEARXNG_URL or SOCIAL_READER_SEARCH_API_KEY for reliable cloud search."
@@ -639,13 +855,66 @@ def search_social(
     succeeded_providers = [a.provider for a in attempts if a.ok]
     failed_providers = [a.provider for a in attempts if not a.ok]
 
+    if resolve:
+        if agg_summary["requested"] > 0:
+            result.resolve_summary = agg_summary
+            result.timings_ms["resolve_hits_ms"] = resolve_total_ms
+            progress(f"resolve hits done {resolve_total_ms}ms")
+        if dropped_post_resolve_irrelevant:
+            result.warnings.append(
+                f"Filtered {dropped_post_resolve_irrelevant} resolved hit(s) whose verified content did not match the query (low_relevance)."
+            )
+        if dropped_post_resolve_media:
+            result.warnings.append(
+                f"Filtered {dropped_post_resolve_media} resolved hit(s) whose media_type was not '{media_type}'."
+            )
+
+        if not resolved_kept:
+            if not succeeded_providers:
+                result.ok = False
+                result.error = last_error or ErrorInfo(code="upstream_error", stage="search", message="All search providers failed.")
+                result.status = "timeout" if result.error.code == "timeout" else "provider_blocked"
+                return result
+            result.ok = True
+            result.error = None
+            result.status = "no_results"
+            result.partial_success = bool(failed_providers or agg_summary["timed_out"] or agg_summary["failed"])
+            result.provider_used = result.provider_used or succeeded_providers[0]
+            if agg_summary["timed_out"] or agg_summary["failed"]:
+                result.warnings.append(
+                    f"Resolved {agg_summary['succeeded']} of {agg_summary['requested']} search hits "
+                    f"({agg_summary['failed']} failed, {agg_summary['timed_out']} timed out)."
+                )
+            elif not (dropped_post_resolve_media or dropped_post_resolve_irrelevant):
+                result.warnings.append(
+                    f"No matching results from {', '.join(succeeded_providers)}; empty results do not prove no content exists on {platform}."
+                )
+            return result
+
+        resolved_kept.sort(key=lambda h: _sort_key_for_hit(h, media_type))
+        result.hits = resolved_kept[:limit]
+        result.ok = True
+        result.partial_success = bool(failed_providers or agg_summary["timed_out"] or agg_summary["failed"])
+        result.status = "partial_success" if result.partial_success else "ok"
+        if agg_summary["timed_out"] or agg_summary["failed"]:
+            result.warnings.append(
+                f"Resolved {agg_summary['succeeded']} of {agg_summary['requested']} search hits "
+                f"({agg_summary['failed']} failed, {agg_summary['timed_out']} timed out)."
+            )
+        if media_type != "any":
+            unverified = sum(1 for h in result.hits if not h.media_verified)
+            if unverified:
+                result.warnings.append(
+                    f"{unverified} hit(s) could not be stream-verified as '{media_type}' (media_verified=false)."
+                )
+        return result
+
     if not hits:
         if not succeeded_providers:
             result.ok = False
             result.error = last_error or ErrorInfo(code="upstream_error", stage="search", message="All search providers failed.")
             result.status = "timeout" if result.error.code == "timeout" else "provider_blocked"
             return result
-        # At least one provider succeeded cleanly: never mask clean zero-results with an earlier provider's rate_limited!
         result.ok = True
         result.error = None
         result.status = "no_results"
@@ -667,44 +936,11 @@ def search_social(
     result.ok = True
     result.partial_success = bool(failed_providers)
     result.status = "partial_success" if result.partial_success else "ok"
-
-    if resolve and result.hits:
-        res_started = perf_counter()
-        progress(f"resolve {len(result.hits)} search hits start")
-        summary = _enrich_hits(
-            result.hits, platform, settings,
-            http_client=http_client, resolver=resolver, resolve_fn=resolve_fn,
-        )
-        result.resolve_summary = summary
-        if summary["timed_out"] or summary["failed"]:
-            result.partial_success = True
-            result.status = "partial_success"
-            result.warnings.append(
-                f"Resolved {summary['succeeded']} of {summary['requested']} search hits "
-                f"({summary['failed']} failed, {summary['timed_out']} timed out)."
-            )
-        if media_type != "any":
-            before = len(result.hits)
-            result.hits = [h for h in result.hits if _matches_media_filter(h, media_type, post_resolve=True)]
-            dropped = before - len(result.hits)
-            if dropped:
-                result.warnings.append(f"Filtered {dropped} resolved hit(s) whose media_type was not '{media_type}'.")
-            result.hits.sort(key=lambda h: _sort_key_for_hit(h, media_type))
-            unverified = sum(1 for h in result.hits if not h.media_verified)
-            if unverified:
-                result.warnings.append(
-                    f"{unverified} hit(s) could not be stream-verified as '{media_type}' (media_verified=false)."
-                )
-            if not result.hits:
-                result.status = "no_results"
-        result.timings_ms["resolve_hits_ms"] = round((perf_counter() - res_started) * 1000)
-        progress(f"resolve hits done {result.timings_ms['resolve_hits_ms']}ms")
-    elif media_type != "any" and result.hits:
+    if media_type != "any" and result.hits:
         unverified = sum(1 for h in result.hits if not h.media_verified)
         if unverified:
             result.warnings.append(
                 f"media_type='{media_type}' was inferred from URLs without stream verification ({unverified} unverified); "
                 f"pass --resolve to verify actual media streams."
             )
-
     return result

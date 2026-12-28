@@ -245,6 +245,10 @@ class ProviderAttempt(BaseModel):
     error_message: str | None = None
     raw_hits: int = 0
     normalized_hits: int = 0
+    filtered_invalid_url: int = 0
+    filtered_wrong_platform: int = 0
+    filtered_unsupported_path: int = 0
+    filtered_duplicate: int = 0
     filtered_irrelevant: int = 0
     filtered_media_type: int = 0
     accepted_hits: int = 0

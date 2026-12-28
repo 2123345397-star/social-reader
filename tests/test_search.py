@@ -279,7 +279,7 @@ def test_search_ssrf_blocks_private_ip():
 def test_search_resolve_bounded_concurrency_and_partial_timeout():
     def fake_resolve(url: str) -> ResolveResult:
         if url.endswith("/101"):
-            return ResolveResult(platform="x", id="101", canonical_url=url, text_content="Resolved ok")
+            return ResolveResult(platform="x", id="101", canonical_url=url, text_content="Resolved test ok")
         raise TimeoutError("per-item timeout")
 
     res = search_social(
@@ -296,7 +296,7 @@ def test_search_resolve_bounded_concurrency_and_partial_timeout():
     )
     assert res.ok is True
     assert len(res.hits) == 2
-    assert res.hits[0].resolved is not None and res.hits[0].resolved.text_content == "Resolved ok"
+    assert res.hits[0].resolved is not None and res.hits[0].resolved.text_content == "Resolved test ok"
     assert res.hits[1].resolved is None
     assert any("102" in w or "resolve" in w.lower() for w in res.warnings)
     assert "resolve_hits_ms" in res.timings_ms
@@ -623,4 +623,226 @@ def test_doctor_reports_search_providers_sanitized(monkeypatch, capsys):
     assert data["search"]["provider_order"]["x"][:2] == ["searxng", "api"]
     assert data["search"]["providers"]["api"]["configured"] is True
     assert data["search"]["providers"]["ddg"]["public_fallback"] is True
+    assert data["search"]["last_status_scope"] == "current_process"
+    assert "empty suggestions" in data["search"]["douyin_sug_note"].lower()
+
+
+def test_p0_concurrent_resolve_preserves_fast_completed_hit_when_first_is_slow():
+    import time
+    from social_reader.schemas import MediaItem
+
+    def staggered_resolve(url: str) -> ResolveResult:
+        if url.endswith("/801"):
+            time.sleep(0.40)
+            return ResolveResult(platform="x", id="801", canonical_url=url, text_content="奶蛙 slow")
+        time.sleep(0.01)
+        return ResolveResult(
+            platform="x", id="802", canonical_url=url, text_content="奶蛙 fast video",
+            media_urls=[MediaItem(type="video", url=_u(EX_HOST, "/fast.mp4"))],
+        )
+
+    res = search_social(
+        "x", "奶蛙", limit=2, media_type="video", resolve=True, provider="bing",
+        provider_fn=lambda p, q, n: [
+            RawHit(url=_u(X_HOST, "/u/status/801"), title="奶蛙 1", source=p),
+            RawHit(url=_u(X_HOST, "/u/status/802"), title="奶蛙 2", source=p),
+        ],
+        resolve_fn=staggered_resolve,
+        settings=Settings(total_timeout_sec=0.16, resolve_timeout_sec=0.5),
+    )
+    assert res.ok is True and res.status == "partial_success"
+    assert res.resolve_summary is not None
+    assert res.resolve_summary["succeeded"] == 1
+    assert res.resolve_summary["timed_out"] == 1
+    by_id = {h.video_id: h for h in res.hits}
+    assert by_id["802"].resolve_status == "ok" and by_id["802"].media_verified is True and by_id["802"].media_type == "video"
+    assert by_id["801"].resolve_status == "timeout"
+
+
+def test_p0_video_only_overcollects_and_backfills_past_text_only_hit():
+    from social_reader.schemas import MediaItem
+
+    def resolve_x_video(url: str) -> ResolveResult:
+        if url.endswith("/601"):
+            return ResolveResult(platform="x", id="601", canonical_url=url, text_content="奶蛙 纯文字帖")
+        return ResolveResult(
+            platform="x", id="602", canonical_url=url, text_content="奶蛙 实拍视频",
+            media_urls=[MediaItem(type="video", url=_u(EX_HOST, "/v.mp4"))],
+        )
+
+    res = search_social(
+        "x", "奶蛙", limit=1, media_type="video", resolve=True, provider="bing",
+        provider_fn=lambda p, q, n: [
+            RawHit(url=_u(X_HOST, "/u/status/601"), title="奶蛙 1", source=p),
+            RawHit(url=_u(X_HOST, "/u/status/602"), title="奶蛙 2", source=p),
+        ],
+        resolve_fn=resolve_x_video,
+        settings=Settings(),
+    )
+    assert res.ok is True and res.status == "ok"
+    assert [h.video_id for h in res.hits] == ["602"]
+    assert res.hits[0].media_type == "video" and res.hits[0].media_verified is True
+
+
+def test_p1_weak_genre_tokens_and_exact_handle_matching():
+    from social_reader.search.pipeline import _assess_relevance
+
+    weak_hit = SearchHit(
+        url=_u(X_HOST, "/u/status/700"), canonical_url=_u(X_HOST, "/u/status/700"),
+        video_id="700", title="A funny video", source="bing",
+    )
+    rel, reason = _assess_relevance(weak_hit, "奶蛙 video")
+    assert rel == "low" and reason == "weak_genre_token_only"
+
+    fake_handle_hit = SearchHit(
+        url=_u(X_HOST, "/NASAFake/status/701"), canonical_url=_u(X_HOST, "/NASAFake/status/701"),
+        video_id="701", title="Update from @NASAFake today", source="bing",
+    )
+    rel_fake, _ = _assess_relevance(fake_handle_hit, "@NASA")
+    assert rel_fake == "low"
+
+    real_handle_hit = SearchHit(
+        url=_u(X_HOST, "/NASA/status/702"), canonical_url=_u(X_HOST, "/NASA/status/702"),
+        video_id="702", title="Launch update", source="bing",
+    )
+    rel_real, reason_real = _assess_relevance(real_handle_hit, "@NASA")
+    assert rel_real == "high" and reason_real == "handle_match"
+
+
+def test_p1_unrelated_sug_expansions_rejected():
+    from social_reader.search.pipeline import _select_expansions
+
+    assert _select_expansions("奶蛙", ["天气预报", "热门电影"]) == []
+    assert _select_expansions("奶蛙", ["天气预报", "奶蛙 饲养"]) == ["奶蛙 饲养"]
+
+    seen_q: list[str] = []
+
+    def prov(name: str, q: str, n: int) -> list[RawHit]:
+        seen_q.append(q)
+        if "天气预报" in q:
+            return [RawHit(url=_u(DY_HOST, "/video/999001"), title="今日天气预报", source=name)]
+        return []
+
+    res = search_social(
+        "douyin", "奶蛙", provider="bing", expand_sug=True, limit=5,
+        provider_fn=prov, sug_fn=lambda q: (["天气预报", "热门电影"], None), settings=Settings(),
+    )
+    assert res.hits == []
+    assert not any("天气预报" in q for q in seen_q)
+
+
+def test_p1_post_resolve_relevance_reevaluation_drops_irrelevant_and_backfills():
+    from social_reader.schemas import MediaItem
+
+    def resolve_fn(url: str) -> ResolveResult:
+        if url.endswith("/911"):
+            return ResolveResult(
+                platform="x", id="911", canonical_url=url, text_content="今天天气预报阴转多云",
+                media_urls=[MediaItem(type="video", url=_u(EX_HOST, "/weather.mp4"))],
+            )
+        return ResolveResult(
+            platform="x", id="912", canonical_url=url, text_content="奶蛙喂食日常",
+            media_urls=[MediaItem(type="video", url=_u(EX_HOST, "/frog.mp4"))],
+        )
+
+    res = search_social(
+        "x", "奶蛙", limit=1, media_type="video", resolve=True, provider="bing",
+        provider_fn=lambda p, q, n: [
+            RawHit(url=_u(X_HOST, "/u/status/911"), title=None, snippet=None, source=p),
+            RawHit(url=_u(X_HOST, "/u/status/912"), title=None, snippet=None, source=p),
+        ],
+        resolve_fn=resolve_fn,
+        settings=Settings(),
+    )
+    assert res.ok is True and [h.video_id for h in res.hits] == ["912"]
+    assert res.hits[0].relevance == "high"
+    assert any("did not match the query" in w for w in res.warnings)
+
+
+def test_p1_bing_rss_unwrap_and_normalization_diagnostics():
+    import base64
+
+    target = _u(DY_HOST, "/video/7102615567722466568")
+    b64 = base64.urlsafe_b64encode(target.encode("utf-8")).decode("ascii").rstrip("=")
+    bing_ck = _u("www.bing.com", f"/ck/a?u=a1{b64}")
+    rss = (
+        '<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>'
+        f"<item><title>奶蛙 视频</title><link>{bing_ck}</link><description>奶蛙</description></item>"
+        "</channel></rss>"
+    )
+    res = search_social(
+        "douyin", "奶蛙", provider="bing", limit=5, settings=Settings(),
+        http_client=_mock_client(lambda req: httpx.Response(200, text=rss)),
+        resolver=PUBLIC_DNS,
+    )
+    assert res.ok is True and [h.video_id for h in res.hits] == ["7102615567722466568"]
+
+    bad_rss = (
+        '<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>'
+        f'<item><title>Other</title><link>{_u(EX_HOST, "/news")}</link><description>x</description></item>'
+        f'<item><title>Profile</title><link>{_u(DY_HOST, "/user/abc")}</link><description>x</description></item>'
+        "</channel></rss>"
+    )
+    res_bad = search_social(
+        "douyin", "奶蛙", provider="bing", limit=5, settings=Settings(),
+        http_client=_mock_client(lambda req: httpx.Response(200, text=bad_rss)),
+        resolver=PUBLIC_DNS,
+    )
+    att = res_bad.provider_attempts[0]
+    assert att.raw_hits == 2 * att.queries_run and att.normalized_hits == 0
+    assert att.filtered_wrong_platform == att.queries_run and att.filtered_unsupported_path == att.queries_run
+    assert any("URL normalization" in w for w in res_bad.warnings)
+
+
+def test_p1_read_ocr_auto_enables_keyframes_and_prefer_muxed(monkeypatch, capsys):
+    from social_reader.schemas import KeyframeResult, TranscriptResult
+
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(
+        cli, "resolve_link",
+        lambda url, **kw: ResolveResult(platform="douyin", id="123", canonical_url=_u(DY_HOST, "/video/123")),
+    )
+
+    def fake_tr(url, **kw):
+        seen["prefer_muxed"] = kw.get("prefer_muxed")
+        return TranscriptResult(platform="douyin", id="123", source="local_asr", full_text="hello")
+
+    def fake_kf(url, **kw):
+        seen["kf_ocr"] = kw.get("ocr")
+        return KeyframeResult(platform="douyin", id="123", source_type="url", ocr_text="caption")
+
+    monkeypatch.setattr(cli, "get_transcript", fake_tr)
+    monkeypatch.setattr(cli, "extract_keyframes", fake_kf)
+    code = cli.main(["read", _u(DY_HOST, "/video/123"), "--asr", "--ocr"])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert seen["prefer_muxed"] is True and seen["kf_ocr"] is True
+    assert payload["stages"]["keyframes"] == "ok" and payload["stages"]["ocr"] == "ok"
+
+
+def test_p2_douyin_playwm_caps_keyframe_window_to_metadata_duration(tmp_path):
+    from social_reader.keyframes import _write_frames
+    from social_reader.schemas import KeyframeResult
+
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"fake")
+    sampled: list[float] = []
+
+    def fake_extract(ffmpeg, vid, out, width, ts, count, timeout):
+        sampled.append(ts)
+        # Write a minimal valid SOF0 JPEG header so _jpeg_size succeeds
+        out.write_bytes(b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x20\x00\x40\x01\x01\x11\x00\xff\xd9")
+
+    res = KeyframeResult(platform="douyin", metadata_duration_sec=13.73)
+    _write_frames(
+        video, res, ffmpeg="ffmpeg", ffprobe="ffprobe", count=6, max_width=640,
+        destination=tmp_path / "out", run_id="t1", timeout=30.0,
+        start_sec=None, end_sec=None, contact_sheet=False,
+        probe_duration=lambda *a: 16.74, frame_extractor=fake_extract,
+        ocr=False, ocr_region="subtitle", ocr_languages=None, tesseract_path=None,
+        sheet_composer=None,
+    )
+    assert len(sampled) == 6
+    assert max(sampled) <= 13.73
+
 
