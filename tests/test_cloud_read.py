@@ -468,17 +468,22 @@ def test_youtube_keyframe_failure_preserves_http_status_and_cover_hint(monkeypat
 
 
 def test_hanging_subtitles_hard_timeout_preserves_resolve_and_runs_keyframes(monkeypatch, capsys):
+    import threading
     import time as _time
 
+    stop = threading.Event()
     monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(
         platform="youtube", id="Rww7zst5XhA", canonical_url="https://www.youtube.com/watch?v=Rww7zst5XhA", title="Kept"
     ))
-    monkeypatch.setattr(transcript, "fetch_youtube_subtitles", lambda *a, **kw: _time.sleep(60))
+    monkeypatch.setattr(transcript, "fetch_youtube_subtitles", lambda *a, **kw: stop.wait(60))
     monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: KeyframeResult(
         platform="youtube", frames=[KeyframeItem(index=1, path="sheet", size_bytes=100)]
     ))
     started = _time.perf_counter()
-    assert cli.main(["read", URL, "--subtitles-timeout", "0.3", "--total-timeout", "10", "--keyframes"]) == 0
+    try:
+        assert cli.main(["read", URL, "--subtitles-timeout", "0.3", "--total-timeout", "10", "--keyframes"]) == 0
+    finally:
+        stop.set()
     elapsed = _time.perf_counter() - started
     assert elapsed < 3.0
     data = json.loads(capsys.readouterr().out)
@@ -759,19 +764,18 @@ def test_missing_file_with_small_filesize_not_too_large(tmp_path):
         keyframes._download_video(URL, tmp_path, {"max_filesize": url_guard.MEDIA_LIMIT}, KeyframeResult(), factory=MissingYDL)
 
 
-def test_timeout_pool_queue_wait_counts_toward_budget():
+def test_timeout_pool_queue_wait_counts_toward_budget(monkeypatch):
     import threading
     import time as _time
 
-    acquired = []
-    for _ in range(_deadline._ISOLATED_MAX):
-        assert _deadline._isolated_sem.acquire(blocking=False)
-        acquired.append(True)
+    sem = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(_deadline, "_isolated_sem", sem)
+    assert sem.acquire(blocking=False)
+    stop = threading.Event()
 
     def release_one():
         _time.sleep(0.10)
-        _deadline._isolated_sem.release()
-        acquired.pop()
+        sem.release()
 
     t = threading.Thread(target=release_one, daemon=True)
     t.start()
@@ -780,14 +784,13 @@ def test_timeout_pool_queue_wait_counts_toward_budget():
     try:
         with _deadline.budget(5.0):
             with pytest.raises(url_guard.UrlGuardError) as exc:
-                _deadline.run_with_timeout(lambda: _time.sleep(2.0), 0.22, "subtitles", timings=timings)
+                _deadline.run_with_timeout(lambda: stop.wait(2.0), 0.22, "subtitles", timings=timings)
         elapsed = _time.perf_counter() - started
         assert exc.value.code == "timeout"
         assert elapsed < 0.36
         assert timings["queue_wait_ms"] >= 70 and timings["worker_run_ms"] < 200
     finally:
-        for _ in acquired:
-            _deadline._isolated_sem.release()
+        stop.set()
 
 
 def test_ocr_brand_words_and_asr_empty_segments_and_low_conf_read(monkeypatch, capsys):
