@@ -2,6 +2,7 @@ import os
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from time import perf_counter
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -77,14 +78,16 @@ def resolve_youtube(
 
 
 def _fetch_transcript(video_id: str, languages: Sequence[str], settings: Settings) -> FetchedTranscript | None:
+    sub_cap = min(settings.subtitles_timeout_sec, settings.timeout_sec)
+
     class TimedSession(Session):
         def request(self, method, url, **kwargs):
-            rem = remaining(min(20.0, settings.timeout_sec))
+            rem = remaining(sub_cap)
             kwargs["timeout"] = (min(10.0, rem), rem)
             return super().request(method, url, **kwargs)
 
         def send(self, request, **kwargs):
-            rem = remaining(min(20.0, settings.timeout_sec))
+            rem = remaining(sub_cap)
             kwargs["timeout"] = (min(10.0, rem), rem)
             proxy = resolve_proxy(
                 request.url, ("http", "https", "socks5", "socks5h"),
@@ -129,11 +132,11 @@ def _fetch_transcript(video_id: str, languages: Sequence[str], settings: Setting
 
 def _public_captions(video_id: str, languages: Sequence[str], settings: Settings,
                      transcript_fetcher: TranscriptFetcher | None, result: TranscriptResult) -> bool:
+    started = perf_counter()
     try:
-        with budget(min(20.0, settings.timeout_sec)):
-            fetched = (transcript_fetcher(video_id, languages) if transcript_fetcher
-                       else _fetch_transcript(video_id, languages, settings))
-            remaining()
+        fetched = (transcript_fetcher(video_id, languages) if transcript_fetcher
+                   else _fetch_transcript(video_id, languages, settings))
+        remaining()
         if fetched is not None:
             segments = []
             for snippet in fetched:
@@ -155,6 +158,8 @@ def _public_captions(video_id: str, languages: Sequence[str], settings: Settings
                                               use_system_certs=settings.use_system_certs)
     except (YouTubeTranscriptApiException, ValueError, KeyError):
         pass
+    finally:
+        result.timings_ms["subtitle_lookup_ms"] = round((perf_counter() - started) * 1000)
     return False
 
 
@@ -175,36 +180,40 @@ def fetch_youtube_subtitles(
     languages = DEFAULT_LANGUAGES if languages is None else languages
 
     def attempt(cookie: Path | None) -> TranscriptResult:
-        if cookie is None and _public_captions(video_id, languages, settings, transcript_fetcher, result):
-            return result
-        if result.error and result.error.code == "ssrf_blocked":
-            return result
-        try:
-            remaining()
-            info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "youtube", cookie) | {
-                "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
-            })
-        except UrlGuardError as exc:
-            result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
-            return result
-        except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-            result.error = access_error(exc, "youtube", settings)
-            if result.error.hint and result.error.hint not in result.warnings:
-                result.warnings.append(result.error.hint)
-            return result
-        fast_path_error = result.error if cookie is None else None
-        tracks = read_tracks(
-            result, info, languages, settings=settings, domains=SUBTITLE_DOMAINS,
-            headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
-            downloader=subtitle_downloader, use_cookie=cookie is not None,
-        )
+        with budget(min(settings.subtitles_timeout_sec, settings.timeout_sec)):
+            if cookie is None and _public_captions(video_id, languages, settings, transcript_fetcher, result):
+                return result
+            if result.error and result.error.code in {"ssrf_blocked", "timeout"}:
+                return result
+            fb_started = perf_counter()
+            try:
+                remaining()
+                info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "youtube", cookie) | {
+                    "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
+                })
+            except UrlGuardError as exc:
+                result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
+                return result
+            except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+                result.error = access_error(exc, "youtube", settings)
+                if result.error.hint and result.error.hint not in result.warnings:
+                    result.warnings.append(result.error.hint)
+                return result
+            finally:
+                result.timings_ms["subtitle_fallback_ms"] = round((perf_counter() - fb_started) * 1000)
+            fast_path_error = result.error if cookie is None else None
+            tracks = read_tracks(
+                result, info, languages, settings=settings, domains=SUBTITLE_DOMAINS,
+                headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
+                downloader=subtitle_downloader, use_cookie=cookie is not None,
+            )
 
-        if (cookie is None and tracks.error and tracks.error.code == "no_transcript"
-                and DATACENTER_WARNING in result.warnings):
-            tracks.error = ErrorInfo(code="rate_limited", message="YouTube blocked the public subtitle request.",
-                                     hint=DATACENTER_WARNING)
-        elif fast_path_error and tracks.error and tracks.error.code == "no_transcript":
-            tracks.error = fast_path_error
-        return tracks
+            if (cookie is None and tracks.error and tracks.error.code == "no_transcript"
+                    and DATACENTER_WARNING in result.warnings):
+                tracks.error = ErrorInfo(code="rate_limited", message="YouTube blocked the public subtitle request.",
+                                         hint=DATACENTER_WARNING)
+            elif fast_path_error and tracks.error and tracks.error.code == "no_transcript":
+                tracks.error = fast_path_error
+            return tracks
 
     return with_cookie_access("youtube", settings, use_byo_cookie, result, attempt)

@@ -2,13 +2,17 @@ import asyncio
 import base64
 import json
 import os
+import sys
 from shutil import which
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
-from mcp.shared.memory import create_connected_server_and_client_session
+try:
+    from mcp.shared.memory import create_connected_server_and_client_session
+except ImportError:
+    create_connected_server_and_client_session = None
 
 from social_reader import adapters, server
 from social_reader.config import Settings
@@ -30,6 +34,14 @@ SCHEMA_KEYS = {
 }
 
 
+def _structured(result):
+    return getattr(result, "structuredContent", None) or getattr(result, "structured_content", None)
+
+
+def _is_error(result) -> bool:
+    return bool(getattr(result, "isError", getattr(result, "is_error", False)))
+
+
 def test_tool_invocation_and_registration(monkeypatch):
     def mock_x(url, *, include_thread, settings, use_byo_cookie):
         assert not use_byo_cookie
@@ -47,33 +59,47 @@ def test_tool_invocation_and_registration(monkeypatch):
     monkeypatch.setattr(server, "read_transcript", mock_transcript)
 
     async def run_session():
-        async with create_connected_server_and_client_session(mcp) as client:
-            tools = await client.list_tools()
-            assert {tool.name for tool in tools.tools} == {
+        if create_connected_server_and_client_session is not None:
+            async with create_connected_server_and_client_session(mcp) as client:
+                tools = await client.list_tools()
+                assert {tool.name for tool in tools.tools} == {
+                    "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
+                }
+                response = await client.call_tool(
+                    "resolve_link", {"url_or_text": "Read https://x.com/a/status/123.", "include_thread": True}
+                )
+                assert not _is_error(response)
+                result = _structured(response)
+                assert set(result) == SCHEMA_KEYS
+                assert result["ok"] is True and result["text_content"] == "A post"
+                assert result["error"] is None
+                response = await client.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3", "languages": ["en"]})
+                assert not _is_error(response)
+                assert _structured(response)["full_text"] == "A caption"
+        else:
+            tools = await mcp.list_tools()
+            assert {tool.name for tool in tools} == {
                 "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
             }
-            response = await client.call_tool(
-                "resolve_link", {"url_or_text": "Read https://x.com/a/status/123.", "include_thread": True}
-            )
-            assert not response.isError
-            result = response.structuredContent
-            assert set(result) == SCHEMA_KEYS
-            assert result["ok"] is True and result["text_content"] == "A post"
-            assert result["error"] is None
-            response = await client.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3", "languages": ["en"]})
-            assert not response.isError
-            assert response.structuredContent["full_text"] == "A caption"
+            reply = server.resolve_link("Read https://x.com/a/status/123.", include_thread=True)
+            result = _structured(reply)
+            assert set(result) == SCHEMA_KEYS and result["ok"] is True and result["text_content"] == "A post"
+            tr = server.get_transcript("yt:Ab1_CD2-ef3", languages=["en"])
+            assert _structured(tr)["full_text"] == "A caption"
 
     asyncio.run(run_session())
 
 
 def test_stdio_tool_registration(tmp_path):
-    command = which("uv")
-    assert command
-
-    async def run_session():
+    if os.getenv("SOCIAL_READER_TEST_MCP_V2") == "1":
+        params = StdioServerParameters(command=sys.executable, args=["-c", "from social_reader.server import main; main()"])
+    else:
+        command = which("uv")
+        assert command
         params = StdioServerParameters(command=command, args=["run", "--no-sync", "social-reader-mcp"],
                                        env={"UV_CACHE_DIR": str(tmp_path / "uv-cache")})
+
+    async def run_session():
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as client:
                 await client.initialize()
@@ -81,10 +107,15 @@ def test_stdio_tool_registration(tmp_path):
                     "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
                 }
                 lean = await client.call_tool("resolve_link", {"url_or_text": "invalid", "lean": True})
-                assert "author" not in lean.structuredContent and lean.structuredContent["error"]["code"] == "invalid_input"
+                lean_data = _structured(lean)
+                assert "author" not in lean_data and lean_data["error"]["code"] == "invalid_input"
                 response = await client.call_tool("get_transcript", {"url_or_id": "12345"})
-                assert not response.isError
-                assert response.structuredContent["error"]["code"] == "invalid_input"
+                assert not _is_error(response)
+                assert _structured(response)["error"]["code"] == "invalid_input"
+                kf = await client.call_tool("extract_keyframes", {"url_or_local_path": ""})
+                assert not _is_error(kf) and _structured(kf)["error"]["code"] == "invalid_input"
+                au = await client.call_tool("extract_audio", {"url_or_local_path": ""})
+                assert not _is_error(au) and _structured(au)["error"]["code"] == "invalid_input"
 
     asyncio.run(run_session())
 
@@ -108,7 +139,7 @@ def test_platform_routes_return_schema_offline(link, platform, monkeypatch):
     monkeypatch.setattr(adapters, f"resolve_{platform}", mock_adapter)
     reply = resolve_link(link)
     assert isinstance(reply, CallToolResult)
-    result = reply.structuredContent
+    result = _structured(reply)
     assert set(result) == SCHEMA_KEYS
     assert result["ok"] and result["platform"] == platform
     assert result["canonical_url"] == link and result["error"] is None

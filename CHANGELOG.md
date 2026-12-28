@@ -2,6 +2,19 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.7] - 2026-12-28
+
+### Fixed
+- **True per-stage timeouts & hard-bounded blocking subtitle cancellation (`_deadline.py`, `adapters/youtube.py`, `adapters/_subtitles.py`, `transcript.py`, `cli.py`, `config.py`)**: Added configurable stage budgets (`--resolve-timeout` default `15s`, `--subtitles-timeout` default `20s`) and a daemon-thread hard-timeout runner (`run_with_timeout`) covering the entire public subtitle flow (`youtube-transcript-api` + `yt-dlp` fallback + download), preventing a hung YouTube subtitle lookup from exhausting the 90s total budget and starving `keyframes`/ASR. Added `subtitle_lookup_ms`, `subtitle_fallback_ms`, `subtitle_download_ms`, `timeout_stage`, and stage-specific timeout hints.
+- **YouTube original audio track selection (`adapters/_ytdlp.py`)**: Ranked audio streams to exclude `dubbed-auto` / auto-dubbed tracks first, prefer `original` / `language_preference > 0` and original video language match, and use bitrate only as tie-breaker.
+- **Reliable OCR quality scoring & static watermark filtering (`ocr.py`, `keyframes.py`, `schemas.py`, `cli.py`)**: Added confidence thresholds (`>= 75` for `high`), symbol/single-character noise filtering, cross-frame static `@handle`/watermark deduplication, `medium`/`noisy` quality tiers, per-frame `ocr_confidence`/`ocr_quality`/`ocr_region`, optional `--ocr-debug` (`ocr_raw_text`), and a bounded global OCR worker semaphore (`SOCIAL_READER_OCR_MAX_WORKERS`).
+- **Fix X duplicate video downloads & add media cache diagnostics (`keyframes.py`, `_media_cache.py`, `schemas.py`)**: Stopped misclassifying muxed MP4s with missing `yt-dlp` `vcodec`/`acodec` metadata as `audio`, added `ffprobe` stream-type verification (`muxed` / `audio_only` / `video_only`), surfaced `media_cache_hit`, `cache_kind`, `download_count`, `downloaded_bytes`, and `media_stream_kind`, and emitted final download byte counts in `--progress`.
+- **Cleaner `display_title` & ASR-success subtitle downgrade (`schemas.py`, `transcript.py`)**: Stripped trailing `t.co`/URLs and skipped emoji-only/hashtag-only lines when deriving `display_title` (falling back to `Author - platform kind - date`), and replaced cookie-prompting subtitle warnings with a clear local-ASR-succeeded note when ASR succeeds after subtitle `auth_required`.
+
+### Added
+- **Concurrent ASR CPU/worker controls, `--fast` tier, RTF telemetry & Simplified Chinese prompt (`transcript.py`, `config.py`, `cli.py`, `schemas.py`)**: Auto-detected cgroup/host CPU limits for `WhisperModel(cpu_threads=...)` (`SOCIAL_READER_ASR_CPU_THREADS`), bounded concurrent CPU ASR runs via semaphore (`SOCIAL_READER_ASR_MAX_CONCURRENT`), added `--fast` (`tiny` tier), populated `asr_metrics` (`model_cache_hit`, `cpu_threads`, `queue_wait_ms`, `rtf`, `avg_logprob`, `quality`) with low-confidence hints, and passed `initial_prompt="以下是简体中文内容。"` when Simplified Chinese (`zh`/`zh-cn`/`zh-hans`) is requested.
+- **Dual MCP 1.x + 2.x CI matrix (`.github/workflows/ci.yml`, `tests/test_server.py`)**: Added a dedicated `test-mcp-v2` CI job verifying all 4 MCP tools end-to-end on `mcp>=2,<3` alongside the locked `mcp 1.x` suite.
+
 ## [0.2.6] - 2026-12-28
 
 ### Fixed

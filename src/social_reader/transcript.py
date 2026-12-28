@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import lru_cache
 from inspect import signature
 from pathlib import Path
-from threading import Lock, RLock
+from threading import BoundedSemaphore, Lock, RLock
 from time import perf_counter
 from traceback import walk_tb
 from urllib.parse import urlsplit
@@ -17,7 +17,7 @@ import httpx
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
-from ._deadline import progress
+from ._deadline import progress, remaining, run_with_timeout
 from ._media_cache import has_cached_lookup, short_link, stage, timed
 from .adapters import detect_platform, routed_url
 from .adapters._fields import number, text
@@ -133,8 +133,45 @@ def _native_stdout_to_stderr():
 
 
 _model_lock = Lock()
+_asr_sem_lock = Lock()
+_asr_sem_limit = 1
+_asr_sem = BoundedSemaphore(_asr_sem_limit)
 _AUDIO_FORMAT = "bestaudio[filesize<=256M]/bestaudio/best[height<=720]/best"
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,95})?")
+_SIMPLIFIED_ZH_PROMPT = "以下是简体中文内容。"
+
+
+def _effective_cpu_threads(configured: int = 0) -> int:
+    if configured > 0:
+        return configured
+    cpus = float(os.cpu_count() or 2)
+    try:
+        raw = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="utf-8").strip().split()
+        if len(raw) == 2 and raw[0] != "max" and int(raw[1]) > 0:
+            cpus = min(cpus, int(raw[0]) / int(raw[1]))
+    except (OSError, ValueError):
+        try:
+            quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text(encoding="utf-8").strip())
+            period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text(encoding="utf-8").strip())
+            if quota > 0 and period > 0:
+                cpus = min(cpus, quota / period)
+        except (OSError, ValueError):
+            pass
+    return max(1, min(4, int(cpus) or 1))
+
+
+def _asr_semaphore(limit: int) -> BoundedSemaphore:
+    global _asr_sem, _asr_sem_limit
+    limit = max(1, min(8, limit))
+    with _asr_sem_lock:
+        if limit != _asr_sem_limit:
+            _asr_sem = BoundedSemaphore(limit)
+            _asr_sem_limit = limit
+        return _asr_sem
+
+
+def _is_simplified_chinese(preferred_tag: str) -> bool:
+    return preferred_tag.strip().lower().replace("_", "-") in {"zh", "zh-cn", "zh-hans", "zh-sg"}
 
 
 def _download_audio(url: str, directory: Path, extract_options: dict, result):
@@ -147,10 +184,11 @@ def _download_audio(url: str, directory: Path, extract_options: dict, result):
 
 
 @lru_cache(maxsize=2)
-def _model(name, device, compute_type):
+def _model(name, device, compute_type, cpu_threads=0):
     from faster_whisper import WhisperModel
 
-    return WhisperModel(name, device=device, compute_type=compute_type)
+    extra = {"cpu_threads": cpu_threads} if cpu_threads > 0 and _accepts(WhisperModel, cpu_threads=cpu_threads) else {}
+    return WhisperModel(name, device=device, compute_type=compute_type, **extra)
 
 
 def clear_asr_model_cache():
@@ -273,7 +311,7 @@ def _segments(items):
 
 
 @_native_stdout_to_stderr()
-def _recognize(audio, result, settings, language, custom):
+def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool = False):
     try:
         if custom:
             with stage(result, "transcribe_ms"):
@@ -296,16 +334,57 @@ def _recognize(audio, result, settings, language, custom):
                                  "Use extract_keyframes (contact_sheet=true) or OCR to inspect on-screen text.",
                         )
                         return result
-            with stage(result, "model_load_ms"), _model_lock:
-                model = _model(settings.asr_model, settings.asr_device, settings.asr_compute_type)
-            with stage(result, "transcribe_ms"):
-                opts = dict(language=language, vad_filter=True, condition_on_previous_text=False)
-                items, info = model.transcribe(samples if samples is not None else str(audio),
-                                               **(opts if _accepts(model.transcribe, **opts) else {}))
-                language = info.language
-                if samples is None:
-                    result.duration_sec = result.media_duration_sec = number(getattr(info, "duration", None))
-                segments = list(_segments(items))
+            cpu_threads = _effective_cpu_threads(settings.asr_cpu_threads)
+            sem = _asr_semaphore(settings.asr_max_concurrent)
+            q_started = perf_counter()
+            with sem:
+                queue_wait_ms = round((perf_counter() - q_started) * 1000)
+                result.timings_ms["asr_queue_ms"] = queue_wait_ms
+                with stage(result, "model_load_ms"), _model_lock:
+                    hits_before = _model.cache_info().hits
+                    model = _model(settings.asr_model, settings.asr_device, settings.asr_compute_type, cpu_threads)
+                    model_cache_hit = _model.cache_info().hits > hits_before
+                logprobs: list[float] = []
+                no_speech_probs: list[float] = []
+                with stage(result, "transcribe_ms"):
+                    opts: dict = dict(language=language, vad_filter=True, condition_on_previous_text=False)
+                    if simplified_zh and _accepts(model.transcribe, initial_prompt=_SIMPLIFIED_ZH_PROMPT):
+                        opts["initial_prompt"] = _SIMPLIFIED_ZH_PROMPT
+                    items, info = model.transcribe(samples if samples is not None else str(audio),
+                                                   **(opts if _accepts(model.transcribe, **opts) else {}))
+                    language = info.language
+                    if samples is None:
+                        result.duration_sec = result.media_duration_sec = number(getattr(info, "duration", None))
+                    raw_items = list(items)
+                    for raw_item in raw_items:
+                        if isinstance(lp := getattr(raw_item, "avg_logprob", None), (int, float)):
+                            logprobs.append(float(lp))
+                        if isinstance(nsp := getattr(raw_item, "no_speech_prob", None), (int, float)):
+                            no_speech_probs.append(float(nsp))
+                    segments = list(_segments(raw_items))
+                dur = result.media_duration_sec or result.duration_sec
+                t_ms = result.timings_ms.get("transcribe_ms", 0)
+                avg_lp = round(sum(logprobs) / len(logprobs), 3) if logprobs else None
+                avg_nsp = round(sum(no_speech_probs) / len(no_speech_probs), 3) if no_speech_probs else None
+                quality = ("low" if avg_lp is not None and avg_lp < -0.7 else
+                           "medium" if avg_lp is not None and avg_lp < -0.4 else "high")
+                result.asr_metrics = {
+                    "model": settings.asr_model,
+                    "model_cache_hit": model_cache_hit,
+                    "cpu_threads": cpu_threads,
+                    "queue_wait_ms": queue_wait_ms,
+                    "audio_duration_sec": round(dur, 2) if dur else None,
+                    "transcribe_ms": t_ms,
+                    "rtf": round((t_ms / 1000.0) / dur, 3) if dur and dur > 0 else None,
+                    "avg_logprob": avg_lp,
+                    "avg_no_speech_prob": avg_nsp,
+                    "quality": quality,
+                }
+                if quality == "low":
+                    result.warnings.append(
+                        f"Local ASR confidence is low (model={settings.asr_model}, avg_logprob={avg_lp}); "
+                        "consider --asr-model base/small or cross-checking on-screen OCR."
+                    )
     except _NoAudioTrackError:
         return _no_audio(result)
     except Exception as exc:
@@ -363,6 +442,8 @@ def get_transcript(
                                  hint=cookie_hint(platform))
         return result
 
+    sub_fallback_code: str | None = None
+    sub_warning_start = len(result.warnings)
     if prefer_subtitles:
         routing_ms = result.timings_ms["resolve_ms"]
         started = perf_counter()
@@ -377,32 +458,32 @@ def get_transcript(
             target.subtitle_status = "ok" if target.ok else ("no_public_subtitles" if code == "no_transcript" else code)
             if target.error and code == "timeout":
                 target.error.stage = "subtitles"
+                target.timeout_stage = "subtitles"
             progress(f"subtitles done {elapsed_ms}ms {target.subtitle_status}")
 
-        if platform == "youtube":
-            target = fetch_youtube_subtitles(
-                video_id, languages=languages, settings=settings, use_byo_cookie=use_byo_cookie, transcript_fetcher=transcript_fetcher,
-                ytdlp_extract=ytdlp_extract, subtitle_downloader=subtitle_downloader,
-                http_client=http_client, resolver=resolver,
-            )
-        elif platform == "bilibili":
-            target = fetch_bilibili_subtitles(
-                canonical_url, languages=languages, settings=settings, use_byo_cookie=use_byo_cookie, ytdlp_extract=ytdlp_extract,
-                subtitle_downloader=subtitle_downloader, http_client=http_client, resolver=resolver,
-            )
-        elif platform == "x":
-            fx_result = None
-            if not use_byo_cookie and (ytdlp_extract is None or x_fetch_json is not None):
-                fx_result = fetch_x_subtitles(
-                    canonical_url, languages=languages, settings=settings, fetch_json=x_fetch_json, timing_result=result,
-                    http_client=http_client, resolver=resolver, subtitle_downloader=subtitle_downloader,
+        def lookup_subtitles():
+            if platform == "youtube":
+                return fetch_youtube_subtitles(
+                    video_id, languages=languages, settings=settings, use_byo_cookie=use_byo_cookie, transcript_fetcher=transcript_fetcher,
+                    ytdlp_extract=ytdlp_extract, subtitle_downloader=subtitle_downloader,
+                    http_client=http_client, resolver=resolver,
                 )
-                if fx_result is not None and (fx_result.ok or (fx_result.error and fx_result.error.code == "ssrf_blocked")):
-                    record_timings(fx_result)
+            if platform == "bilibili":
+                return fetch_bilibili_subtitles(
+                    canonical_url, languages=languages, settings=settings, use_byo_cookie=use_byo_cookie, ytdlp_extract=ytdlp_extract,
+                    subtitle_downloader=subtitle_downloader, http_client=http_client, resolver=resolver,
+                )
+            if platform == "x":
+                fx_result = None
+                if not use_byo_cookie and (ytdlp_extract is None or x_fetch_json is not None):
+                    fx_result = fetch_x_subtitles(
+                        canonical_url, languages=languages, settings=settings, fetch_json=x_fetch_json, timing_result=result,
+                        http_client=http_client, resolver=resolver, subtitle_downloader=subtitle_downloader,
+                    )
+                    if fx_result is not None and (fx_result.ok or (fx_result.error and fx_result.error.code == "ssrf_blocked")):
+                        return fx_result
+                if fx_result is not None and fx_result.error and fx_result.error.code == "no_transcript" and ytdlp_extract is None:
                     return fx_result
-            if fx_result is not None and fx_result.error and fx_result.error.code == "no_transcript" and ytdlp_extract is None:
-                target = fx_result
-            else:
                 if fx_result and fx_result.error and fx_result.error.code != "no_transcript":
                     result.warnings.extend(filter(None, [fx_result.error.message, fx_result.error.hint]))
 
@@ -418,15 +499,21 @@ def get_transcript(
                             downloader=subtitle_downloader, use_cookie=cookie is not None,
                         )
                     except UrlGuardError as exc:
-                        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+                        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
                         return result
                     except (DownloadError, ExtractorError, OSError, ValueError) as exc:
                         result.error = access_error(exc, platform, settings)
                         return result
 
-                target = with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
-        else:
+                return with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
             result.warnings.append("The Douyin adapter does not expose public subtitle tracks.")
+            return result
+
+        try:
+            target = run_with_timeout(lookup_subtitles, settings.subtitles_timeout_sec, "subtitles")
+        except UrlGuardError as exc:
+            result.ok = False
+            result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage or "subtitles")
             target = result
         record_timings(target)
         result = target
@@ -438,6 +525,8 @@ def get_transcript(
         if not allow_local_asr and result.error and result.error.code != "no_transcript":
             return result
         if result.error and result.error.code != "no_transcript":
+            sub_fallback_code = result.error.code
+            sub_warning_start = len(result.warnings)
             result.warnings.extend(filter(None, [result.error.message, result.error.hint]))
 
     if not allow_local_asr:
@@ -470,9 +559,16 @@ def get_transcript(
 
     preferred = next((tag.strip() for tag in languages or [] if tag.strip()), "")
     language = re.split("[-_]", preferred.lower())[0] or None
+    simplified_zh = _is_simplified_chinese(preferred)
 
     def recognize(audio):
-        return _recognize(audio, result, settings, language, asr_transcriber)
+        out = _recognize(audio, result, settings, language, asr_transcriber, simplified_zh=simplified_zh)
+        if out.ok and out.source == "local_asr" and sub_fallback_code:
+            out.warnings[sub_warning_start:] = [
+                f"Public subtitles were unavailable ({sub_fallback_code}); transcribed locally via ASR (no cookies needed)."
+            ]
+            out.timeout_stage = None
+        return out
 
     if local:
         return recognize(local)

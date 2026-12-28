@@ -457,3 +457,169 @@ def test_youtube_keyframe_failure_preserves_http_status_and_cover_hint(monkeypat
     assert "HTTP 403" in kf["error"]["message"] and "signature/token" in kf["error"]["message"]
     assert cover_url in kf["error"]["hint"]
     assert any(cover_url in w for w in kf["warnings"])
+
+
+def test_hanging_subtitles_hard_timeout_preserves_resolve_and_runs_keyframes(monkeypatch, capsys):
+    import time as _time
+
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(
+        platform="youtube", id="Rww7zst5XhA", canonical_url="https://www.youtube.com/watch?v=Rww7zst5XhA", title="Kept"
+    ))
+    monkeypatch.setattr(transcript, "fetch_youtube_subtitles", lambda *a, **kw: _time.sleep(60))
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: KeyframeResult(
+        platform="youtube", frames=[KeyframeItem(index=1, path="sheet", size_bytes=100)]
+    ))
+    started = _time.perf_counter()
+    assert cli.main(["read", URL, "--subtitles-timeout", "0.3", "--total-timeout", "10", "--keyframes"]) == 0
+    elapsed = _time.perf_counter() - started
+    assert elapsed < 3.0
+    data = json.loads(capsys.readouterr().out)
+    assert data["resolve"]["title"] == "Kept"
+    assert data["transcript"]["error"]["code"] == "timeout"
+    assert data["transcript"]["timeout_stage"] == "subtitles"
+    assert "Subtitles stage timed out" in data["transcript"]["error"]["hint"]
+    assert data["keyframes"]["ok"] and data["content_status"] == "visual"
+
+
+def test_youtube_audio_prefers_original_over_dubbed_auto():
+    info = {
+        "title": "Shorts Demo",
+        "language": "en",
+        "duration": 20,
+        "formats": [
+            {"url": "https://media.example/video", "width": 720, "height": 1280, "vcodec": "avc1", "acodec": "none"},
+            {"url": "https://media.example/ta?acont=dubbed-auto:lang=ta", "vcodec": "none", "acodec": "opus",
+             "abr": 160, "language": "ta", "format_note": "Tamil (auto-dubbed)"},
+            {"url": "https://media.example/en?acont=original", "vcodec": "none", "acodec": "opus",
+             "abr": 128, "language": "en", "language_preference": 10, "format_note": "English (original)"},
+        ],
+    }
+    res = _ytdlp.normalize(info, "youtube", "Ab1_CD2-ef3", "https://www.youtube.com/watch?v=Ab1_CD2-ef3")
+    audio_urls = [m.url for m in res.media_urls if m.type == "audio"]
+    assert audio_urls == ["https://media.example/en?acont=original"]
+
+
+def test_ocr_rejects_noise_and_static_watermark(tmp_path, monkeypatch):
+    frames = []
+    for i in range(1, 5):
+        p = tmp_path / f"f{i}.jpg"
+        p.write_bytes(b"x" * 200)
+        frames.append((i, float(i), p, None))
+
+    def fake_run(args, **kwargs):
+        if args[0] == "ffmpeg":
+            Path(args[-1]).write_bytes(b"img")
+            return NS(stdout=b"", stderr=b"", returncode=0)
+        if args[1] == "--list-langs":
+            return NS(stdout=b"eng", stderr=b"", returncode=0)
+        tsv = (
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            "5\t1\t1\t1\t1\t1\t10\t10\t50\t20\t90\t@NASA\n"
+            "5\t1\t1\t1\t2\t1\t10\t40\t10\t20\t88\t|\n"
+            "5\t1\t1\t1\t2\t2\t25\t40\t10\t20\t85\ta\n"
+            "5\t1\t1\t1\t2\t3\t40\t40\t10\t20\t80\t/\n"
+        ).encode()
+        return NS(stdout=tsv, stderr=b"", returncode=0)
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    res = KeyframeResult()
+    meta = {}
+    ocr.read_frames(frames, res, "test-ocr", ["en"], 5, "ffmpeg", "auto", debug=True, frame_meta=meta)
+    assert res.ocr_quality in {"none", "noisy", "low"} and res.ocr_quality != "high"
+    assert not res.ocr_text and res.ocr_raw_text
+    assert all(m["ocr_region"] == "full" for m in meta.values())
+
+
+def test_x_muxed_mp4_reused_when_vcodec_missing(monkeypatch, tmp_path, capsys):
+    url = "https://x.com/i/status/20"
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    monkeypatch.setattr(_media_cache, "_root", NS(name=str(tmp_path)))
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="x", id="20", canonical_url=url))
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=None))
+    monkeypatch.setattr(transcript, "_decode_audio", lambda *_: [])
+    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name if name != "ffprobe" else None)
+    monkeypatch.setattr(keyframes, "_duration", lambda *_: 5)
+    jpeg = b"\xff\xd8\xff\xc2\x00\x0b\x08\x00\x78\x00\xf0\x01\x01\x11\x00\xff\xd9"
+    monkeypatch.setattr(keyframes, "_extract", lambda *a: a[2].write_bytes(jpeg))
+    dl_count = [0]
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.path = Path(opts["outtmpl"].replace("%(ext)s", "mp4"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def extract_info(self, target, download=True):
+            dl_count[0] += 1
+            self.path.write_bytes(b"mp4data")
+            # Intentionally omit vcodec/acodec like yt-dlp on X direct MP4s.
+            return {"id": "20", "duration": 5.0}
+
+        def prepare_filename(self, info):
+            return str(self.path)
+
+    monkeypatch.setattr(keyframes, "YoutubeDL", FakeYDL)
+    assert cli.main(["read", url, "--no-subtitles", "--asr", "--keyframes-on-no-speech",
+                     "--no-contact-sheet", "--count", "1", "--out", str(tmp_path)]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert dl_count[0] == 1
+    assert data["transcript"]["media_cache_hit"] is False and data["transcript"]["media_stream_kind"] == "muxed"
+    assert data["keyframes"]["ok"] and data["keyframes"]["media_cache_hit"] is True and data["keyframes"]["download_count"] == 0
+
+
+def test_simplified_chinese_asr_prompt_metrics_and_subtitle_downgrade(monkeypatch, tmp_path):
+    seen_opts = {}
+
+    class Samples(list):
+        min = max = lambda self: 0.2
+
+    class Model:
+        def __init__(self, name, device, compute_type, cpu_threads=0):
+            seen_opts["cpu_threads"] = cpu_threads
+
+        def transcribe(self, audio, language=None, vad_filter=True, condition_on_previous_text=False, initial_prompt=None):
+            seen_opts["initial_prompt"] = initial_prompt
+            return [NS(start=0.0, end=2.0, text="简体中文测试", avg_logprob=-0.25, no_speech_prob=0.05)], NS(language="zh")
+
+    transcript.clear_asr_model_cache()
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=Model))
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", NS(VadOptions=NS, get_speech_timestamps=lambda *a: [{"start": 0, "end": 16000}]))
+    monkeypatch.setattr(transcript, "_decode_audio", lambda *_: Samples([1] * 32000))
+    monkeypatch.setattr(transcript, "fetch_bilibili_subtitles", lambda *a, **kw: TranscriptResult(
+        ok=False, platform="bilibili", id="BV1xx411c7mD",
+        error=ErrorInfo(code="auth_required", message="Bilibili requires sign-in to access subtitles for this video.",
+                        hint="Set SOCIAL_READER_BILIBILI_COOKIES_FILE"),
+    ))
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"audio")
+    res = transcript.get_transcript(
+        "BV1xx411c7mD", languages=["zh-CN"], allow_local_asr=True,
+        audio_downloader=lambda *a: clip,
+    )
+    transcript.clear_asr_model_cache()
+    assert res.ok and res.source == "local_asr"
+    assert seen_opts["initial_prompt"] == "以下是简体中文内容。" and seen_opts["cpu_threads"] >= 1
+    assert res.asr_metrics and res.asr_metrics["quality"] == "high"
+    assert any("no cookies needed" in w for w in res.warnings)
+    assert not any("COOKIES_FILE" in w for w in res.warnings)
+
+
+def test_display_title_strips_tco_and_skips_emoji_only_lines():
+    spacex = ResolveResult(
+        platform="x", id="1",
+        text_content="Super Heavy has been caught by Mechazilla! https://t.co/abc",
+    )
+    assert spacex.title is None and spacex.display_title == "Super Heavy has been caught by Mechazilla!"
+
+    nasa = ResolveResult(
+        platform="x", id="2",
+        text_content="🧹🧹🧹\n#BroomstickChallenge",
+        author={"name": "NASA", "handle": "NASA"},
+        published_at="2020-02-11T15:00:00+00:00",
+        media_urls=[{"type": "video", "url": URL}],
+    )
+    assert nasa.title is None and nasa.display_title == "NASA - x video - 2020-02-11"

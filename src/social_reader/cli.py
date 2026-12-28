@@ -74,6 +74,8 @@ def _build_parser() -> argparse.ArgumentParser:
         if command != doctor:
             command.add_argument("--timeout", type=_seconds, help="Request timeout in seconds (default 30).")
             command.add_argument("--total-timeout", type=_seconds, help="Total seconds for all stages (default 90).")
+            command.add_argument("--resolve-timeout", type=_seconds, help="Metadata resolve stage cap in seconds (default 15).")
+            command.add_argument("--subtitles-timeout", type=_seconds, help="Subtitles lookup/download stage cap in seconds (default 20).")
             command.add_argument("--progress", action="store_true", help="Report stage timings to stderr.")
     for command in (p_resolve, p_frames, read):
         command.add_argument("--lean", action="store_true", help="Omit nulls and redundant sheet metadata.")
@@ -92,6 +94,7 @@ def _speech_options(p_transcript):
     p_transcript.add_argument("--no-subtitles", action="store_true", help="Skip subtitle lookup and go straight to local ASR.")
     p_transcript.add_argument("--asr", action="store_true", help="Allow optional local faster-whisper ASR fallback.")
     p_transcript.add_argument("--asr-model", help="Whisper model name or org/repo, e.g. tiny or base.")
+    p_transcript.add_argument("--fast", action="store_true", help="Prefer the fast ASR tier (tiny model) unless --asr-model is set.")
     p_transcript.add_argument("--segments", action="store_true", help="Include raw per-cue timestamp segments (omitted by default to save tokens).")
 
 
@@ -104,6 +107,7 @@ def _frame_options(p_frames, sheet=False):
     p_frames.add_argument("--ocr", action="store_true", help="Read on-screen text using Tesseract.")
     p_frames.add_argument("--ocr-lang", action="append", help="OCR language, e.g. zh or en (repeatable).")
     p_frames.add_argument("--ocr-region", choices=("subtitle", "full", "auto"), default="subtitle")
+    p_frames.add_argument("--ocr-debug", action="store_true", help="Include unfiltered raw OCR lines in ocr_raw_text.")
     p_frames.add_argument("--out", default=None, help="Optional output directory for generated JPEGs.")
 
 
@@ -122,6 +126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = Settings.from_env()
         overrides = {key: value for key, value in {
             "timeout_sec": getattr(args, "timeout", None), "total_timeout_sec": getattr(args, "total_timeout", None),
+            "resolve_timeout_sec": getattr(args, "resolve_timeout", None),
+            "subtitles_timeout_sec": getattr(args, "subtitles_timeout", None),
             "cloud_mode": args.cloud, "allow_fake_ip": args.allow_fake_ip,
         }.items() if value}
         settings = replace(settings, **overrides)
@@ -215,6 +221,8 @@ def _call(args, name, func, timings):
         code = result.error.code if result.error else "failed"
         if code == "timeout":
             result.error.stage = result.error.stage or name
+            if hasattr(result, "timeout_stage"):
+                result.timeout_stage = result.error.stage
             result.timings_ms.setdefault("total_ms", elapsed)
     progress(f"{name} done {elapsed}ms {code}")
     return result
@@ -224,8 +232,12 @@ def _execute(args):
     started = perf_counter()
     timings = {}
     if args.command in ("resolve", "read"):
-        post = _call(args, "resolve", lambda: resolve_link(
-            args.url_or_text, include_thread=args.thread, use_byo_cookie=args.byo_cookie, settings=args.settings), timings)
+        def run_resolve():
+            with budget(args.settings.resolve_timeout_sec):
+                return resolve_link(
+                    args.url_or_text, include_thread=args.thread, use_byo_cookie=args.byo_cookie, settings=args.settings,
+                )
+        post = _call(args, "resolve", run_resolve, timings)
         if args.command == "resolve":
             return post
         if post.ok and post.platform == "youtube" and post.canonical_url:
@@ -302,6 +314,7 @@ def _audio(args, source):
 
 
 def _speech(args, source):
+    chosen_model = args.asr_model if args.asr_model is not None else ("tiny" if getattr(args, "fast", False) else None)
     result = get_transcript(
         source,
         prefer_subtitles=not args.no_subtitles,
@@ -309,7 +322,7 @@ def _speech(args, source):
         allow_local_asr=args.asr,
         **({"prefer_muxed": True} if args.command == "read" and args.asr and
            (args.keyframes or args.keyframes_on_no_speech) else {}),
-        **({"asr_model": args.asr_model} if args.asr_model is not None else {}),
+        **({"asr_model": chosen_model} if chosen_model is not None else {}),
         use_byo_cookie=args.byo_cookie, settings=args.settings,
     )
     if result.ok and not args.segments and result.segments:
@@ -329,7 +342,8 @@ def _frames(args, source):
         start_sec=args.start,
         end_sec=args.end,
         contact_sheet=args.contact_sheet,
-        **({"ocr": True, "ocr_languages": args.ocr_lang, "ocr_region": args.ocr_region} if args.ocr else {}),
+        **({"ocr": True, "ocr_languages": args.ocr_lang, "ocr_region": args.ocr_region,
+            **({"ocr_debug": True} if getattr(args, "ocr_debug", False) else {})} if args.ocr else {}),
         output_dir=args.out,
         use_byo_cookie=args.byo_cookie, settings=args.settings,
     )

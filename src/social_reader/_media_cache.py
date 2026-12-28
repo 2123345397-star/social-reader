@@ -159,6 +159,10 @@ def _sweep(ttl):
             del _entries[key]
 
 
+def _stream_label(kind: str) -> str:
+    return {"video": "muxed", "audio": "audio_only", "frames": "video_only"}.get(kind, "unknown")
+
+
 def cached_media(result, settings, directory, kind, download, *, enabled=True):
     """Never cache request options or credentials. Partition BYO media by source jar revision."""
     global _root
@@ -182,6 +186,11 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
                     path, _, _, result.metadata_duration_sec = _entries[key]
                     local = directory / key
                     _link(path, local)
+                    result.media_cache_hit = True
+                    result.cache_kind = candidate
+                    result.download_count = 0
+                    result.downloaded_bytes = 0
+                    result.media_stream_kind = _stream_label(candidate)
                     return local
     before = result.timings_ms.get("resolve_ms", 0)
     try:
@@ -194,9 +203,17 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
         path, kind = downloaded
     else:
         path = downloaded
-    if not path or not ttl or result.auth_mode_used != initial_auth:
+    if not path:
         return path
     size = path.stat().st_size
+    result.media_cache_hit = False
+    result.cache_kind = kind
+    result.download_count = (result.download_count or 0) + 1
+    result.downloaded_bytes = (result.downloaded_bytes or 0) + size
+    result.media_stream_kind = _stream_label(kind)
+    progress(f"download done {size} bytes")
+    if not ttl or result.auth_mode_used != initial_auth:
+        return path
     if not 0 < size <= MEDIA_LIMIT:
         raise OSError("Downloaded media exceeds the cache limit.")
     with _lock:

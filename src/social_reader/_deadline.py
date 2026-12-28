@@ -1,7 +1,9 @@
 """One monotonic budget per invocation, including nested adapter calls."""
 import sys
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
+from threading import Thread
 from time import perf_counter
 
 from .schemas import ErrorInfo
@@ -25,7 +27,9 @@ class Deadline:
 
         rem = min(stage_cap, self.expires_at - perf_counter())
         if rem <= 0:
-            raise UrlGuardError("timeout", "Time budget exhausted.", HINT, stage=stage_name.get())
+            stage = stage_name.get()
+            err = timeout_error(stage)
+            raise UrlGuardError(err.code, err.message, err.hint, stage=stage)
         return rem
 
 
@@ -50,7 +54,9 @@ def downloaded(size):
 
 @contextmanager
 def budget(seconds, progress=False):
-    token = current.set(Deadline(min(seconds, remaining()), progress))
+    parent = current.get()
+    keep_progress = progress or (parent.progress if parent else False)
+    token = current.set(Deadline(min(seconds, remaining()), keep_progress))
     try:
         yield current.get()
     finally:
@@ -69,5 +75,48 @@ def operation(name, *, check_after=True):
         stage_name.reset(token)
 
 
-def timeout_error(stage):
+def run_with_timeout(func, seconds: float, stage: str):
+    """Run a potentially blocking call with a hard wall-clock cap inside a child budget."""
+    cap = min(seconds, remaining())
+    if cap <= 0:
+        err = timeout_error(stage)
+        from .url_guard import UrlGuardError
+        raise UrlGuardError(err.code, err.message, err.hint, stage=stage)
+    future: Future = Future()
+
+    def target():
+        try:
+            with budget(cap), operation(stage, check_after=False):
+                future.set_result(func())
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+
+    ctx = copy_context()
+    thread = Thread(target=ctx.run, args=(target,), daemon=True, name=f"sr-{stage}")
+    thread.start()
+    try:
+        return future.result(timeout=cap)
+    except FutureTimeoutError:
+        from .url_guard import UrlGuardError
+        err = timeout_error(stage, has_remaining_budget=remaining() > 1.0)
+        raise UrlGuardError(err.code, err.message, err.hint, stage=stage) from None
+
+
+def timeout_error(stage, *, has_remaining_budget: bool | None = None):
+    if has_remaining_budget is None:
+        parent = current.get()
+        has_remaining_budget = bool(parent and (parent.expires_at - perf_counter()) > 1.0)
+    if stage == "subtitles":
+        follow = ("Remaining budget can still run local ASR or keyframes. "
+                  if has_remaining_budget else "No total budget remained for later stages. ")
+        hint = f"Subtitles stage timed out. {follow}Adjust --subtitles-timeout or --total-timeout if needed."
+        return ErrorInfo(stage=stage, code="timeout", message="Subtitles lookup exceeded its stage time budget.", hint=hint)
+    if stage == "resolve":
+        hint = "Metadata resolve stage timed out. Adjust --resolve-timeout or --total-timeout for slow endpoints."
+        return ErrorInfo(stage=stage, code="timeout", message="Metadata resolve exceeded its stage time budget.", hint=hint)
+    if stage:
+        follow = "Other stages may still run if total budget remains. " if has_remaining_budget else ""
+        hint = f"The {stage} stage timed out. {follow}{HINT}"
+        return ErrorInfo(stage=stage, code="timeout", message=f"The {stage} stage exceeded its time budget.", hint=hint)
     return ErrorInfo(stage=stage, code="timeout", message="Time budget exhausted.", hint=HINT)

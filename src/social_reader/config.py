@@ -35,12 +35,17 @@ class Settings:
     douyin_api_token: str | None = None
     timeout_sec: float = 30.0
     total_timeout_sec: float = 90.0
+    resolve_timeout_sec: float = 15.0
+    subtitles_timeout_sec: float = 20.0
     cloud_mode: bool = False
     max_redirects: int = 5
     user_agent: str = f"social-reader/{__version__}"
     asr_model: str = "small"
     asr_device: str = "auto"
     asr_compute_type: str = "int8"
+    asr_cpu_threads: int = 0
+    asr_max_concurrent: int = 1
+    ocr_max_workers: int = 2
 
     douyin_cookies_file: str | None = None
     x_cookies_file: str | None = None
@@ -67,6 +72,13 @@ class Settings:
             object.__setattr__(self, "use_system_certs", True)
         if not math.isfinite(self.total_timeout_sec) or self.total_timeout_sec <= 0:
             object.__setattr__(self, "total_timeout_sec", 90.0)
+        if not math.isfinite(self.resolve_timeout_sec) or self.resolve_timeout_sec <= 0:
+            object.__setattr__(self, "resolve_timeout_sec", 15.0)
+        if not math.isfinite(self.subtitles_timeout_sec) or self.subtitles_timeout_sec <= 0:
+            object.__setattr__(self, "subtitles_timeout_sec", 20.0)
+        object.__setattr__(self, "asr_cpu_threads", max(0, int(self.asr_cpu_threads or 0)))
+        object.__setattr__(self, "asr_max_concurrent", max(1, min(8, int(self.asr_max_concurrent or 1))))
+        object.__setattr__(self, "ocr_max_workers", max(1, min(6, int(self.ocr_max_workers or 2))))
         base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
         if base_url:
             try:
@@ -121,6 +133,26 @@ class Settings:
             total_timeout = float(env.get("SOCIAL_READER_TOTAL_TIMEOUT", "90"))
         except ValueError:
             total_timeout = 90.0
+        try:
+            resolve_timeout = float(env.get("SOCIAL_READER_RESOLVE_TIMEOUT", "15"))
+        except ValueError:
+            resolve_timeout = 15.0
+        try:
+            subtitles_timeout = float(env.get("SOCIAL_READER_SUBTITLES_TIMEOUT", "20"))
+        except ValueError:
+            subtitles_timeout = 20.0
+        try:
+            asr_cpu_threads = int(env.get("SOCIAL_READER_ASR_CPU_THREADS", "0"))
+        except ValueError:
+            asr_cpu_threads = 0
+        try:
+            asr_max_concurrent = int(env.get("SOCIAL_READER_ASR_MAX_CONCURRENT", "1"))
+        except ValueError:
+            asr_max_concurrent = 1
+        try:
+            ocr_max_workers = int(env.get("SOCIAL_READER_OCR_MAX_WORKERS", "2"))
+        except ValueError:
+            ocr_max_workers = 2
         cert_setting = env.get("SOCIAL_READER_USE_SYSTEM_CERTS", "").strip().lower()
         return cls(
             douyin_api_base_url=env.get("DOUYIN_API_BASE_URL"),
@@ -143,9 +175,14 @@ class Settings:
             use_system_certs=cert_setting in TRUTHY if cert_setting else any(env.get(key) for key in CA_ENV),
             timeout_sec=timeout,
             total_timeout_sec=total_timeout,
+            resolve_timeout_sec=resolve_timeout,
+            subtitles_timeout_sec=subtitles_timeout,
             cloud_mode=env.get("SOCIAL_READER_CLOUD", "").strip().lower() in TRUTHY,
             max_redirects=max_redirects,
             asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "small",
             asr_device=env.get("SOCIAL_READER_ASR_DEVICE") or "auto",
             asr_compute_type=env.get("SOCIAL_READER_ASR_COMPUTE_TYPE") or "int8",
+            asr_cpu_threads=asr_cpu_threads,
+            asr_max_concurrent=asr_max_concurrent,
+            ocr_max_workers=ocr_max_workers,
         )

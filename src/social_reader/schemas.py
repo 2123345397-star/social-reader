@@ -1,6 +1,11 @@
-from typing import Literal
+import re
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+_URL_RE = re.compile(r"https?://\S+", re.I)
+_TAG_OR_MENTION_RE = re.compile(r"^(?:[@#][\w.-]+|\s)+$")
+_WORD_OR_CJK_RE = re.compile(r"[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 Platform = Literal["douyin", "x", "bilibili", "youtube", "unknown"]
 KeyframePlatform = Platform | Literal["local"]
@@ -78,11 +83,30 @@ class ResolveResult(BaseModel):
         if self.display_title is None:
             if self.title:
                 self.display_title = self.title
-            elif self.text_content:
-                first_line = next((line.strip() for line in self.text_content.splitlines() if line.strip()), "")
-                if first_line:
-                    self.display_title = first_line if len(first_line) <= 120 else first_line[:117].rstrip() + "..."
+            else:
+                candidate = self._derive_display_title()
+                if candidate:
+                    self.display_title = candidate
         return self
+
+    def _derive_display_title(self) -> str | None:
+        for raw_line in self.text_content.splitlines():
+            cleaned = _URL_RE.sub("", raw_line).strip()
+            cleaned = re.sub(r"\s+", " ", cleaned).strip(" -|:;,.·•")
+            if not cleaned or _TAG_OR_MENTION_RE.fullmatch(cleaned):
+                continue
+            if not _WORD_OR_CJK_RE.search(cleaned):
+                continue
+            return cleaned if len(cleaned) <= 120 else cleaned[:117].rstrip() + "..."
+        if self.ok and (self.author or self.media_urls or self.published_at):
+            who = (self.author.name or (f"@{self.author.handle}" if self.author.handle else None)) if self.author else None
+            kind = ("video" if any(m.type == "video" for m in self.media_urls) else
+                    "image" if any(m.type == "image" for m in self.media_urls) else "post")
+            date = self.published_at[:10] if self.published_at and len(self.published_at) >= 10 else None
+            parts = [p for p in (who, f"{self.platform} {kind}", date) if p]
+            if parts:
+                return " - ".join(parts)
+        return None
 
 
 class TranscriptSegment(BaseModel):
@@ -95,6 +119,12 @@ class MediaResult(BaseModel):
     duration_sec: float | None = None
     metadata_duration_sec: float | None = None
     media_duration_sec: float | None = None
+    media_cache_hit: bool | None = None
+    cache_kind: str | None = None
+    download_count: int | None = None
+    downloaded_bytes: int | None = None
+    media_stream_kind: Literal["muxed", "audio_only", "video_only", "unknown"] | None = None
+    timeout_stage: str | None = None
     timings_ms: dict[str, int] = Field(default_factory=dict)
 
 
@@ -109,6 +139,7 @@ class TranscriptResult(MediaResult):
     language: str | None = None
     full_text: str = ""
     segments: list[TranscriptSegment] = Field(default_factory=list)
+    asr_metrics: dict[str, Any] | None = None
     auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
     warnings: list[str] = Field(default_factory=list)
     error: ErrorInfo | None = None
@@ -116,6 +147,9 @@ class TranscriptResult(MediaResult):
 
 class KeyframeItem(BaseModel):
     ocr_text: str | None = None
+    ocr_confidence: float | None = None
+    ocr_quality: Literal["high", "medium", "low", "noisy", "none"] | None = None
+    ocr_region: str | None = None
     index: int = Field(ge=1)
     timestamp_sec: float | None = None
     path: str
@@ -126,7 +160,8 @@ class KeyframeItem(BaseModel):
 
 
 class KeyframeResult(MediaResult):
-    ocr_quality: Literal["high", "low", "none", "unavailable"] | None = None
+    ocr_quality: Literal["high", "medium", "low", "noisy", "none", "unavailable"] | None = None
+    ocr_raw_text: str | None = None
     ok: bool = True
     platform: KeyframePlatform = "unknown"
     id: str | None = None

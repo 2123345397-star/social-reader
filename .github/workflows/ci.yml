@@ -69,3 +69,22 @@ jobs:
               sys.exit(1)
           print("License check passed: zero GPL/AGPL distributions installed.")
           PY
+
+  test-mcp-v2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Install with MCP 2.x and verify all 4 MCP tools
+        env:
+          SOCIAL_READER_TEST_MCP_V2: "1"
+        run: |
+          uv venv .venv-mcp2
+          uv pip install --python .venv-mcp2/bin/python -e . "mcp>=2,<3" "pytest>=8.0"
+          .venv-mcp2/bin/pytest -v tests/test_server.py

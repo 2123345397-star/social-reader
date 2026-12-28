@@ -169,8 +169,9 @@ def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str)
     if thumbnail is None and best_thumb is not None:
         thumbnail = http_url(best_thumb.get("url"))
 
+    video_lang = (text(info.get("language")) or "").casefold().split("-")[0]
     best_video: tuple[tuple[int, int, int, float], dict] | None = None
-    best_audio: tuple[float, dict] | None = None
+    best_audio: tuple[tuple[int, int, int, float], dict] | None = None
     for stream in [info, *items(info.get("requested_formats")), *items(info.get("formats"))]:
         stream = record(stream)
         if not http_url(stream.get("url")) or stream.get("ext") == "mhtml" or stream.get("protocol") == "mhtml":
@@ -178,7 +179,17 @@ def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str)
         if stream.get("vcodec") == "none":
             if stream.get("acodec") == "none":
                 continue
-            score = number(stream.get("abr")) or number(stream.get("tbr")) or 0.0
+            note = " ".join(
+                str(stream.get(k) or "") for k in ("format_note", "format", "format_id", "url")
+            ).lower()
+            dubbed = ("dubbed-auto" in note or "auto-dubbed" in note
+                      or ("dubbed" in note and "original" not in note))
+            original = (1 if (integer(stream.get("language_preference")) or 0) > 0
+                        or "acont=original" in note or "original" in note else 0)
+            stream_lang = (text(stream.get("language")) or "").casefold().split("-")[0]
+            lang_match = 1 if (video_lang and stream_lang == video_lang) else 0
+            bitrate = number(stream.get("abr")) or number(stream.get("tbr")) or 0.0
+            score = (0 if dubbed else 1, original, lang_match, bitrate)
             if best_audio is None or score > best_audio[0]:
                 best_audio = (score, stream)
         else:

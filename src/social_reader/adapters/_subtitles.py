@@ -2,6 +2,7 @@ import json
 import re
 from collections.abc import Callable, Iterator, Sequence
 from html import unescape
+from time import perf_counter
 from urllib.parse import urljoin
 
 import httpx
@@ -76,7 +77,7 @@ def _download(
         if cookie_platform and (header := cookie_header_for(url, cookie_platform, settings)):
             hop_headers["Cookie"] = header
         with guarded_stream(
-            "GET", url, timeout=settings.timeout_sec, domains=domains, client=client, resolver=resolver,
+            "GET", url, timeout=remaining(settings.timeout_sec), domains=domains, client=client, resolver=resolver,
             headers=hop_headers, allow_fake_ip=settings.allow_fake_ip,
             trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
             proxy_url=proxy_url,
@@ -131,46 +132,50 @@ def read_tracks(
     result.metadata_duration_sec = number(info.get("duration"))
     error = ErrorInfo(code="no_transcript", message="No usable public subtitles were found.")
     seen = set()
-    for language, track in _tracks(info, languages):
-        if id(track) in seen:
-            continue
-        seen.add(id(track))
-        try:
-            remaining()
-            raw = track.get("data")
-            if not isinstance(raw, (str, bytes)):
-                url = text(track.get("url"))
-                if not url:
-                    continue
-                if downloader is None:
-                    raw = retry_transient(lambda: _download(
-                        url, settings, domains, headers, client, resolver, result.platform if use_cookie else None,
-                        proxy_url=settings.proxy_for(result.platform)))
+    dl_started = perf_counter()
+    try:
+        for language, track in _tracks(info, languages):
+            if id(track) in seen:
+                continue
+            seen.add(id(track))
+            try:
+                remaining()
+                raw = track.get("data")
+                if not isinstance(raw, (str, bytes)):
+                    url = text(track.get("url"))
+                    if not url:
+                        continue
+                    if downloader is None:
+                        raw = retry_transient(lambda: _download(
+                            url, settings, domains, headers, client, resolver, result.platform if use_cookie else None,
+                            proxy_url=settings.proxy_for(result.platform)))
+                    else:
+                        validate_url(url, domains=domains, resolver=resolver, allow_fake_ip=settings.allow_fake_ip)
+                        raw = downloader(url, remaining(settings.timeout_sec))
+                if len(raw if isinstance(raw, bytes) else raw.encode()) > SUBTITLE_LIMIT:
+                    raise ValueError("The subtitle exceeded 4 MB.")
+                if segments := transcript_segments(raw, track["ext"]):
+                    return fill_transcript(result, language, segments)
+            except UrlGuardError as exc:
+                error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
+                if exc.code in {"timeout", "ssrf_blocked"}:
+                    break
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status in {401, 403, 412, 429}:
+                    limited = status in {412, 429}
+                    error = ErrorInfo(code="rate_limited" if limited else "auth_required",
+                                      message=f"The platform denied the subtitle request (HTTP {status}).",
+                                      hint=BILIBILI_LIMIT_HINT if limited and result.platform == "bilibili" else None)
                 else:
-                    validate_url(url, domains=domains, resolver=resolver, allow_fake_ip=settings.allow_fake_ip)
-                    raw = downloader(url, remaining(settings.timeout_sec))
-            if len(raw if isinstance(raw, bytes) else raw.encode()) > SUBTITLE_LIMIT:
-                raise ValueError("The subtitle exceeded 4 MB.")
-            if segments := transcript_segments(raw, track["ext"]):
-                return fill_transcript(result, language, segments)
-        except UrlGuardError as exc:
-            error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
-            if exc.code in {"timeout", "ssrf_blocked"}:
-                break
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            if status in {401, 403, 412, 429}:
-                limited = status in {412, 429}
-                error = ErrorInfo(code="rate_limited" if limited else "auth_required",
-                                  message=f"The platform denied the subtitle request (HTTP {status}).",
-                                  hint=BILIBILI_LIMIT_HINT if limited and result.platform == "bilibili" else None)
-            else:
-                error = ErrorInfo(code="upstream_error", message=f"The subtitle request returned HTTP {status}.")
-        except (httpx.HTTPError, OSError) as exc:
-            error = classify_network_error(exc, label="subtitle", trust_env_proxy=settings.trust_env_proxy,
-                                           use_system_certs=settings.use_system_certs)
-        except ValueError:
-            result.warnings.append(f"Could not read the {language} subtitle track.")
-    result.ok = False
-    result.error = error
-    return result
+                    error = ErrorInfo(code="upstream_error", message=f"The subtitle request returned HTTP {status}.")
+            except (httpx.HTTPError, OSError) as exc:
+                error = classify_network_error(exc, label="subtitle", trust_env_proxy=settings.trust_env_proxy,
+                                               use_system_certs=settings.use_system_certs)
+            except ValueError:
+                result.warnings.append(f"Could not read the {language} subtitle track.")
+        result.ok = False
+        result.error = error
+        return result
+    finally:
+        result.timings_ms["subtitle_download_ms"] = round((perf_counter() - dl_started) * 1000)
