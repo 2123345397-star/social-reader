@@ -122,32 +122,61 @@ def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str)
                 break
 
     thumbnail = http_url(info.get("thumbnail"))
-    thumbnails = items(info.get("thumbnails"))
-    if thumbnail is None:
-        thumbnail = next(
-            (url for entry in reversed(thumbnails) if (url := http_url(record(entry).get("url")))), None,
-        )
-    media = []
-    seen = set()
+    thumbnails = [record(entry) for entry in items(info.get("thumbnails")) if http_url(record(entry).get("url"))]
+    best_thumb = next((entry for entry in reversed(thumbnails) if http_url(entry.get("url")) == thumbnail), None)
+    if best_thumb is None and thumbnails:
+        best_thumb = max(
+            enumerate(thumbnails),
+            key=lambda pair: (integer(pair[1].get("height")) or 0, integer(pair[1].get("width")) or 0, pair[0]),
+        )[1]
+    if thumbnail is None and best_thumb is not None:
+        thumbnail = http_url(best_thumb.get("url"))
+
+    best_video: tuple[tuple[int, int, int, float], dict] | None = None
+    best_audio: tuple[float, dict] | None = None
     for stream in [info, *items(info.get("requested_formats")), *items(info.get("formats"))]:
         stream = record(stream)
-        if (url := http_url(stream.get("url"))) and url not in seen:
+        if not http_url(stream.get("url")) or stream.get("ext") == "mhtml" or stream.get("protocol") == "mhtml":
+            continue
+        if stream.get("vcodec") == "none":
+            if stream.get("acodec") == "none":
+                continue
+            score = number(stream.get("abr")) or number(stream.get("tbr")) or 0.0
+            if best_audio is None or score > best_audio[0]:
+                best_audio = (score, stream)
+        else:
+            score = (
+                integer(stream.get("height")) or 0,
+                integer(stream.get("width")) or 0,
+                1 if stream.get("acodec") not in {None, "none"} else 0,
+                number(stream.get("tbr")) or 0.0,
+            )
+            if best_video is None or score > best_video[0]:
+                best_video = (score, stream)
+
+    media = []
+    seen = set()
+    for kind, picked in (("video", best_video[1] if best_video else None), ("audio", best_audio[1] if best_audio else None)):
+        if picked is None:
+            continue
+        url = http_url(picked.get("url"))
+        if url and url not in seen:
             seen.add(url)
+            duration = number(picked.get("duration")) or number(info.get("duration"))
             media.append(MediaItem(
-                type="audio" if stream.get("vcodec") == "none" else "video",
+                type=kind,
                 url=url,
                 cover_url=thumbnail,
-                width=integer(stream.get("width")),
-                height=integer(stream.get("height")),
-                duration_sec=number(stream.get("duration")) or number(info.get("duration")),
+                width=integer(picked.get("width")),
+                height=integer(picked.get("height")),
+                duration_sec=duration,
+                duration_source="metadata" if duration is not None else None,
             ))
-    for image in [*thumbnails, {"url": thumbnail}]:
-        image = record(image)
-        if (url := http_url(image.get("url"))) and url not in seen:
-            seen.add(url)
-            media.append(MediaItem(
-                type="image", url=url, width=integer(image.get("width")), height=integer(image.get("height")),
-            ))
+    cover = best_thumb or ({"url": thumbnail} if thumbnail else None)
+    if cover and (cover_url := http_url(cover.get("url"))) and cover_url not in seen:
+        media.append(MediaItem(
+            type="image", url=cover_url, width=integer(cover.get("width")), height=integer(cover.get("height")),
+        ))
     return ResolveResult(
         platform=platform,
         id=video_id,

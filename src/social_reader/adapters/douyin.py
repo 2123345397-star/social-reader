@@ -112,6 +112,7 @@ def _normalize(post: dict, kind: str, post_id: str) -> ResolveResult:
                 width=integer(video.get("width")),
                 height=integer(video.get("height")),
                 duration_sec=duration / 1000 if duration is not None else None,
+                duration_source="metadata" if duration is not None else None,
             ))
 
     return ResolveResult(

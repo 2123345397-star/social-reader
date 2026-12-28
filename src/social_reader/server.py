@@ -83,9 +83,11 @@ def get_transcript(
     allow_local_asr: bool = False,
     include_segments: bool = False,
     use_byo_cookie: bool = False,
+    asr_model: str | None = None,
 ) -> CallToolResult:
     """Read timed speech captions for a video link, share text, or platform-prefixed ID.
 
+    Local files require allow_local_asr. Choose asr_model=tiny or base for fast CPU inference.
     Pass language codes in preference order. Subtitles/captions are tried first;
     enable allow_local_asr to transcribe audio locally when captions are unavailable.
     By default, per-cue segments are omitted to save tokens (full_text is always returned);
@@ -96,6 +98,7 @@ def get_transcript(
         prefer_subtitles=prefer_subtitles,
         languages=languages,
         allow_local_asr=allow_local_asr,
+        **({"asr_model": asr_model} if asr_model is not None else {}),
         use_byo_cookie=use_byo_cookie,
     )
     if result.ok and not include_segments and result.segments:
@@ -118,9 +121,12 @@ def extract_keyframes(
     output_dir: str | None = None,
     include_images: bool = True,
     use_byo_cookie: bool = False,
+    ocr: bool = False,
+    ocr_languages: list[str] | None = None,
 ) -> CallToolResult:
     """Sample 1–12 JPEG frames from a social video or local file.
 
+    Enable ocr for burned-in text using local Tesseract (ocr_languages e.g. zh, en).
     Defaults to contact_sheet=True (tiling all sampled frames into 1 single JPEG grid)
     to save vision tokens. Set contact_sheet=False for individual full-width frames,
     start_sec/end_sec to target a specific segment of a long video, or
@@ -133,6 +139,7 @@ def extract_keyframes(
         start_sec=start_sec,
         end_sec=end_sec,
         contact_sheet=contact_sheet,
+        **({"ocr": True, "ocr_languages": ocr_languages} if ocr else {}),
         output_dir=output_dir,
         use_byo_cookie=use_byo_cookie,
     )

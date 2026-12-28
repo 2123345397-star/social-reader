@@ -54,8 +54,12 @@ class Settings:
     allow_fake_ip: bool = False
     trust_env_proxy: bool = False
     use_system_certs: bool = False
+    media_cache_ttl_sec: float = 300.0
+    tesseract_path: str | None = None
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.media_cache_ttl_sec) or self.media_cache_ttl_sec < 0:
+            object.__setattr__(self, "media_cache_ttl_sec", 0.0)
         base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
         if base_url:
             try:
@@ -102,6 +106,10 @@ class Settings:
             max_redirects = int(env.get("SOCIAL_READER_MAX_REDIRECTS", "5"))
         except ValueError:
             max_redirects = 5
+        try:
+            ttl = float(env.get("SOCIAL_READER_MEDIA_CACHE_TTL", "300"))
+        except ValueError:
+            ttl = 0.0
         cert_setting = env.get("SOCIAL_READER_USE_SYSTEM_CERTS", "").strip().lower()
         return cls(
             douyin_api_base_url=env.get("DOUYIN_API_BASE_URL"),
@@ -114,6 +122,8 @@ class Settings:
             x_proxy=env.get("SOCIAL_READER_X_PROXY") or None,
             bilibili_proxy=env.get("SOCIAL_READER_BILIBILI_PROXY") or None,
             youtube_proxy=env.get("SOCIAL_READER_YOUTUBE_PROXY") or None,
+            media_cache_ttl_sec=ttl,
+            tesseract_path=env.get("SOCIAL_READER_TESSERACT_PATH") or None,
             ffmpeg_path=env.get("SOCIAL_READER_FFMPEG_PATH") or None,
             ffprobe_path=env.get("SOCIAL_READER_FFPROBE_PATH") or None,
             keyframes_dir=env.get("SOCIAL_READER_KEYFRAMES_DIR") or None,

@@ -2,6 +2,20 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.3] - 2026-12-27
+
+### Added
+- **Pre-Whisper silence + Silero VAD gate & anti-hallucination filtering (`transcript.py`)**: Decodes 16 kHz mono PCM once via external FFmpeg + NumPy (bypassing PyAV `av 19.1.0` incompatibilities) and runs silence + bundled Silero VAD (`< 0.5s` speech) **before** loading or downloading `WhisperModel`, returning `no_transcript` with a visual/OCR hint instead of hallucinated text on non-speech videos. Enables `vad_filter=True`, `condition_on_previous_text=False`, and segment hallucination filters when speech is present.
+- **Language forwarding, persistent model LRU & `--asr-model` override**: Normalizes and forwards the primary `--lang` / `languages` tag (e.g. `zh-CN` -> `zh`) to local ASR, caches up to 2 `WhisperModel` instances per process, adds validated `--asr-model` / `asr_model` overrides (`tiny`, `base`, `small`, etc.), supports local file paths in `get_transcript`, and classifies `socksio`, PyAV, DNS, TLS, Hugging Face, and inference failures into structured `ErrorInfo`.
+- **Bounded process-local media reuse (`_media_cache.py`) & audio-only ASR streams**: Reuses downloaded media within a process across `transcript`, `keyframes`, and `audio` (default `SOCIAL_READER_MEDIA_CACHE_TTL=300`, 4 files / 256 MiB cap, hashed filenames, auth/cookie-revision isolated), and updates `yt-dlp` ASR downloads to `bestaudio[filesize<=256M]/bestaudio/best[height<=720]/best`.
+- **Optional zero-GPL on-screen OCR (`ocr.py`)**: Added `--ocr` / `ocr=True` and `--ocr-lang` / `ocr_languages` on `extract_keyframes` using optional external Apache-2.0 Tesseract on native pre-tiled frames with adjacent-line deduplication and non-fatal warnings when unavailable.
+- **Stage timings & duration provenance**: Added compact `timings_ms`, `metadata_duration_sec`, `media_duration_sec`, and `MediaItem.duration_source="metadata"` with automatic warnings when metadata and probed media durations differ by ≥1s.
+- **SOCKS proxy support**: Added `socksio>=1,<2` (MIT) so `httpx` and Hugging Face model downloads work over `socks5://` / `socks5h://` proxies while keeping zero GPL/AGPL dependencies.
+
+### Fixed
+- **Contact-sheet width budget (`keyframes.py`)**: Subtracted `tile` margin and padding before computing even `tile_w`, ensuring `--max-width 1024` produces `<= 1024px` (exact `1024px` instead of `1036px`).
+- **Token-saving `resolve_link` media compaction (`_ytdlp.py`) & leaner `SKILL.md`**: Compacted YouTube/Bilibili `media_urls` from dozens of raw formats/thumbnails down to at most 1 best video + 1 best audio + 1 best cover image (~95%+ smaller JSON) and trimmed `SKILL.md` for lower cloud-agent prompt overhead.
+
 ## [0.2.2] - 2026-12-27
 
 ### Fixed

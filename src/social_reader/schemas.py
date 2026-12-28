@@ -37,6 +37,14 @@ class MediaItem(BaseModel):
     width: int | None = None
     height: int | None = None
     duration_sec: float | None = None
+    duration_source: Literal["metadata", "media_probe"] | None = None
+
+    def model_dump(self, **kwargs):
+        # Preserve the standalone Python mapping used by existing adapter clients.
+        # JSON serialization and nested ResolveResult dumps include provenance.
+        if not kwargs:
+            kwargs["exclude"] = {"duration_source"}
+        return super().model_dump(**kwargs)
 
 
 class ErrorInfo(BaseModel):
@@ -68,9 +76,16 @@ class TranscriptSegment(BaseModel):
     text: str
 
 
-class TranscriptResult(BaseModel):
+class MediaResult(BaseModel):
+    duration_sec: float | None = None
+    metadata_duration_sec: float | None = None
+    media_duration_sec: float | None = None
+    timings_ms: dict[str, int] = Field(default_factory=dict)
+
+
+class TranscriptResult(MediaResult):
     ok: bool = True
-    platform: Platform
+    platform: KeyframePlatform
     id: str | None = None
     canonical_url: str | None = None
     source: Literal["subtitles", "local_asr", "none"] = "none"
@@ -92,13 +107,13 @@ class KeyframeItem(BaseModel):
     size_bytes: int
 
 
-class KeyframeResult(BaseModel):
+class KeyframeResult(MediaResult):
     ok: bool = True
     platform: KeyframePlatform = "unknown"
     id: str | None = None
     canonical_url: str | None = None
     source_type: Literal["url", "local_file", "unknown"] = "unknown"
-    duration_sec: float | None = None
+    ocr_text: str | None = None
     output_dir: str | None = None
     contact_sheet_path: str | None = None
     frames: list[KeyframeItem] = Field(default_factory=list)
@@ -128,13 +143,12 @@ class AudioAnalysis(BaseModel):
     pacing_summary: str | None = None
 
 
-class AudioResult(BaseModel):
+class AudioResult(MediaResult):
     ok: bool = True
     platform: KeyframePlatform = "unknown"
     id: str | None = None
     canonical_url: str | None = None
     source_type: Literal["url", "local_file", "unknown"] = "unknown"
-    duration_sec: float | None = None
     audio_path: str | None = None
     mime_type: Literal["audio/mpeg"] = "audio/mpeg"
     size_bytes: int | None = None

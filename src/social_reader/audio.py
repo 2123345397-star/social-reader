@@ -9,20 +9,16 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
-from yt_dlp.utils import DownloadError, ExtractorError
 
+from ._media_cache import stage, timed
 from .adapters import detect_platform, routed_url
-from .adapters._ytdlp import access_error, options
-from .adapters.douyin import download_douyin_video, resolve_douyin
-from .adapters.x import download_x_video, resolve_x
+from .adapters.douyin import resolve_douyin
 from .config import Settings
-from .cookies import with_cookie_access
 from .keyframes import (
-    VIDEO_FORMAT,
     DurationProber,
     VideoDownloader,
     _binary,
-    _download_video,
+    _remote_media,
     _duration,
     _local_path,
     _run,
@@ -30,7 +26,7 @@ from .keyframes import (
 )
 from .schemas import AudioAnalysis, AudioResult, ErrorInfo, SyncEvent
 from .transcript import _id_url, _target
-from .url_guard import MEDIA_LIMIT, URL_PATTERN, Resolver, UrlGuardError
+from .url_guard import URL_PATTERN, Resolver, UrlGuardError
 
 Mp3Extractor = Callable[[str, Path, Path, float | None, float | None, float], None]
 PcmDecoder = Callable[[str, Path, float | None, float | None, float], bytes]
@@ -40,7 +36,6 @@ AUDIO_INPUT_OPTIONS = [
     "-protocol_whitelist", "file",
     "-format_whitelist", "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg,asf,h264,hevc,m4v,mjpeg,mp3,wav,flac,aac,m4a",
 ]
-AUDIO_ONLY_FORMAT = "bestaudio/best"
 MAX_ANALYSIS_SEC = 180.0
 ON_BEAT_TOLERANCE_SEC = 0.15
 MAX_AUDIO_EMBED_BYTES = 5 * 1024 * 1024
@@ -242,6 +237,7 @@ def analyze_pcm(
     )
 
 
+@timed
 def extract_audio(
     url_or_local_path: str,
     *,
@@ -316,7 +312,7 @@ def extract_audio(
                 try:
                     duration = (probe_duration or _duration)(ffprobe, source, timeout)
                     if duration and math.isfinite(duration) and duration > 0:
-                        result.duration_sec = duration
+                        result.duration_sec = result.media_duration_sec = duration
                 except (OSError, subprocess.SubprocessError, ValueError):
                     pass
             if result.duration_sec is not None and start_val is not None and start_val >= result.duration_sec:
@@ -327,14 +323,16 @@ def extract_audio(
 
             destination.mkdir(parents=True, exist_ok=True)
             mp3_path = destination / f"{run_id}-audio.mp3"
-            (mp3_extractor or _extract_mp3)(ffmpeg, source, mp3_path, start_val, clip_duration, timeout)
+            with stage(result, "extract_ms"):
+                (mp3_extractor or _extract_mp3)(ffmpeg, source, mp3_path, start_val, clip_duration, timeout)
             if not mp3_path.is_file() or mp3_path.stat().st_size == 0:
                 raise UrlGuardError("upstream_error", "FFmpeg produced no readable audio track.")
             result.audio_path = str(mp3_path)
             result.size_bytes = mp3_path.stat().st_size
 
             if analyze_sync:
-                pcm = (pcm_decoder or _decode_pcm)(ffmpeg, source, start_val, clip_duration, timeout)
+                with stage(result, "decode_ms"):
+                    pcm = (pcm_decoder or _decode_pcm)(ffmpeg, source, start_val, clip_duration, timeout)
                 cuts = (scene_detector or _detect_scene_cuts)(ffmpeg, source, start_val, clip_duration, timeout)
                 result.analysis = analyze_pcm(
                     pcm, 8000, offset_sec=start_val or 0.0, scene_cuts=cuts, include_events=include_events,
@@ -349,43 +347,8 @@ def extract_audio(
         if not remote:
             return process(media_file)
 
-        with tempfile.TemporaryDirectory(prefix="social-reader-audio-") as directory:
-            tmp = Path(directory)
-            if platform == "douyin":
-                post = resolve_douyin(
-                    result.canonical_url, settings=settings, http_client=http_client,
-                    resolver=resolver, use_byo_cookie=use_byo_cookie,
-                )
-                result.auth_mode_used = post.auth_mode_used
-                result.warnings.extend(post.warnings)
-                if not post.ok:
-                    result.error = post.error
-                    return result
-                return process(download_douyin_video(post, tmp, settings, http_client, resolver))
-
-            def download(cookie: Path | None) -> AudioResult:
-                fmt = VIDEO_FORMAT if analyze_sync else AUDIO_ONLY_FORMAT
-                opts = options(settings, platform, cookie) | {
-                    "format": fmt, "skip_download": False, "max_filesize": MEDIA_LIMIT, "fixup": "never",
-                }
-                try:
-                    attempt_dir = tmp / ("authenticated" if cookie else "public")
-                    attempt_dir.mkdir(exist_ok=True)
-                    media = (media_downloader or _download_video)(result.canonical_url, attempt_dir, opts)
-                except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-                    if platform == "x" and media_downloader is None and cookie is None:
-                        post = resolve_x(result.canonical_url, settings=settings)
-                        if post.ok and any(m.type == "video" for m in post.media_urls):
-                            try:
-                                media = download_x_video(post, attempt_dir, settings, http_client, resolver)
-                                return process(media)
-                            except UrlGuardError as fallback:
-                                result.warnings.extend(filter(None, [fallback.message, fallback.hint]))
-                    result.error = access_error(exc, platform, settings)
-                    return result
-                return process(media)
-
-            return with_cookie_access(platform, settings, use_byo_cookie, result, download)
+        return _remote_media(result, settings, use_byo_cookie, http_client, resolver, media_downloader,
+                             "video" if analyze_sync else "audio", process, douyin_resolver=resolve_douyin)
     except UrlGuardError as exc:
         hint = "Use resolve_link to inspect the image URLs directly." if "image note" in exc.message else None
         result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint or hint)

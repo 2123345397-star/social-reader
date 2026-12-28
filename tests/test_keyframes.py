@@ -174,6 +174,7 @@ def test_real_local_ffmpeg(tmp_path):
         output_dir=str(sheet_dir), settings=Settings(),
     )
     assert sheet.ok and sheet.contact_sheet_path and Path(sheet.contact_sheet_path).is_file()
+    assert sheet.frames[0].width <= 480
     assert [f.timestamp_sec for f in sheet.frames] == [0.55, 0.85, 1.15, 1.45]
     assert len(list(sheet_dir.iterdir())) == 1
 
@@ -187,6 +188,10 @@ def test_real_local_ffmpeg(tmp_path):
     assert default_sheet.ok, default_sheet
     assert default_sheet.contact_sheet_path and Path(default_sheet.contact_sheet_path).is_file()
     assert len(default_sheet.frames) == 6 and len(list(default_sheet_dir.iterdir())) == 1
+    assert default_sheet.frames[0].width <= 1024
+    narrow = extract_keyframes(str(source), count=12, max_width=128, contact_sheet=True,
+                               output_dir=str(tmp_path / "narrow"), settings=Settings())
+    assert narrow.ok and narrow.frames[0].width == 124
     assert default_sheet.frames[0].width % 2 == 0 and default_sheet.frames[0].height % 2 == 0
 
 
@@ -205,8 +210,8 @@ def test_compose_sheet_uses_even_tile_dimensions(tmp_path, monkeypatch):
     monkeypatch.setattr(keyframes, "_run", fake_run)
     keyframes._compose_sheet("ffmpeg", frames, tmp_path / "sheet.jpg", 1024, 30.0)
     vf = captured[0][captured[0].index("-vf") + 1]
-    assert "scale=340:170:force_original_aspect_ratio=decrease:force_divisible_by=2," in vf
-    assert "pad=340:170:(ow-iw)/2:(oh-ih)/2:black," in vf
+    assert "scale=336:168:force_original_aspect_ratio=decrease:force_divisible_by=2," in vf
+    assert "pad=336:168:(ow-iw)/2:(oh-ih)/2:black," in vf
 
 
 def test_time_window_validation_and_contact_sheet_offline(tmp_path, installed_binaries):

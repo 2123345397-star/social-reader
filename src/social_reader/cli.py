@@ -28,6 +28,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_transcript.add_argument("--lang", action="append", dest="languages", help="Preferred language code (repeatable).")
     p_transcript.add_argument("--no-subtitles", action="store_true", help="Skip subtitle lookup and go straight to local ASR.")
     p_transcript.add_argument("--asr", action="store_true", help="Allow optional local faster-whisper ASR fallback.")
+    p_transcript.add_argument("--asr-model", help="Whisper model name or org/repo, e.g. tiny or base.")
     p_transcript.add_argument("--segments", action="store_true", help="Include raw per-cue timestamp segments (omitted by default to save tokens).")
     p_transcript.add_argument("--byo-cookie", action="store_true", help="Request direct local BYO cookie access.")
 
@@ -38,6 +39,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_frames.add_argument("--start", type=float, default=None, help="Optional window start in seconds.")
     p_frames.add_argument("--end", type=float, default=None, help="Optional window end in seconds.")
     p_frames.add_argument("--contact-sheet", action="store_true", help="Tile sampled frames into a single JPEG grid.")
+    p_frames.add_argument("--ocr", action="store_true", help="Read on-screen text using Tesseract.")
+    p_frames.add_argument("--ocr-lang", action="append", help="OCR language, e.g. zh or en (repeatable).")
     p_frames.add_argument("--out", default=None, help="Optional output directory for generated JPEGs.")
     p_frames.add_argument("--byo-cookie", action="store_true", help="Request direct local BYO cookie access.")
 
@@ -69,6 +72,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             prefer_subtitles=not args.no_subtitles,
             languages=args.languages,
             allow_local_asr=args.asr,
+            **({"asr_model": args.asr_model} if args.asr_model is not None else {}),
             use_byo_cookie=args.byo_cookie,
         )
         if result.ok and not args.segments and result.segments:
@@ -85,6 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             start_sec=args.start,
             end_sec=args.end,
             contact_sheet=args.contact_sheet,
+            **({"ocr": True, "ocr_languages": args.ocr_lang} if args.ocr else {}),
             output_dir=args.out,
             use_byo_cookie=args.byo_cookie,
         )

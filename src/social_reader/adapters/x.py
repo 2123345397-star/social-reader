@@ -137,6 +137,7 @@ def _article_media_item(entity: dict) -> MediaItem | None:
             width=integer(info.get("width")),
             height=integer(info.get("height")),
             duration_sec=(ms / 1000) if (ms := number(info.get("duration_millis"))) is not None else None,
+            duration_source="metadata" if ms is not None else None,
         )
     return None
 
@@ -170,6 +171,7 @@ def _collect_media(tweet: dict, by_url: dict[str, MediaItem]) -> None:
                 alt_text=text(item.get("altText") or item.get("alt_text")),
                 width=integer(item.get("width")),
                 height=integer(item.get("height")),
+                duration_source="metadata" if duration is not None or duration_ms is not None else None,
                 duration_sec=duration if duration is not None else (
                     duration_ms / 1000 if duration_ms is not None else None
                 ),
@@ -396,11 +398,16 @@ def fetch_x_subtitles(
     if status != 200 or not tweet:
         return None
 
+    duration = None
     manual: dict[str, list[dict]] = {}
     auto: dict[str, list[dict]] = {}
     for source in (tweet, record(tweet.get("quote") or tweet.get("quoted_tweet"))):
         for video in items(record(source.get("media")).get("videos")):
             for cap in items(record(video).get("captions")):
+                if duration is None:
+                    duration = number(video.get("duration"))
+                    if duration is None and (ms := number(video.get("duration_ms"))) is not None:
+                        duration = ms / 1000
                 cap = record(cap)
                 lang = text(cap.get("language")) or "und"
                 fmt = (text(cap.get("format")) or "vtt").lower()
@@ -412,7 +419,7 @@ def fetch_x_subtitles(
 
     result = TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url)
     return read_tracks(
-        result, {"subtitles": manual, "automatic_captions": auto},
+        result, {"subtitles": manual, "automatic_captions": auto, "duration": duration},
         DEFAULT_LANGUAGES if languages is None else languages,
         settings=settings, domains=X_CAPTION_DOMAINS,
         headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,

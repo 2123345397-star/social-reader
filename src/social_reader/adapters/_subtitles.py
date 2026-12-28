@@ -126,6 +126,7 @@ def read_tracks(
     domains: tuple[str, ...], headers: dict[str, str], client: httpx.Client | None = None,
     resolver: Resolver | None = None, downloader: SubtitleDownloader | None = None, use_cookie: bool = False,
 ) -> TranscriptResult:
+    result.metadata_duration_sec = number(info.get("duration"))
     error = ErrorInfo(code="no_transcript", message="No usable public subtitles were found.")
     seen = set()
     for language, track in _tracks(info, languages):

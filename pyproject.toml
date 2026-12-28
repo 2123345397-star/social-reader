@@ -1,6 +1,6 @@
 [project]
 name = "social-reader"
-version = "0.2.2"
+version = "0.2.3"
 description = "Read public social media posts, transcripts, keyframes, and audio A/V sync via MCP and CLI"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=1.2.0,<2",
+    "socksio>=1,<2",
     "httpx>=0.28,<1",
     "pydantic>=2,<3",
     "youtube-transcript-api>=1.2,<2",

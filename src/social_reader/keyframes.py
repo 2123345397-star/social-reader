@@ -12,12 +12,15 @@ import httpx
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from ._media_cache import cached_media, stage as measure, timed
 from .adapters import detect_platform, routed_url
+from .adapters._fields import number
 from .adapters._ytdlp import access_error, options
 from .adapters.douyin import download_douyin_video, resolve_douyin
 from .adapters.x import download_x_video, resolve_x
 from .config import Settings
 from .cookies import with_cookie_access
+from .ocr import read_frames
 from .schemas import ErrorInfo, KeyframeItem, KeyframeResult
 from .transcript import _id_url, _target
 from .url_guard import MEDIA_LIMIT, URL_PATTERN, Resolver, UrlGuardError
@@ -26,24 +29,76 @@ VideoDownloader = Callable[[str, Path, dict], Path]
 DurationProber = Callable[[str, Path, float], float | None]
 FrameExtractor = Callable[[str, Path, Path, int, float | None, int, float], None]
 SheetComposer = Callable[[str, list[Path], Path, int, float], None]
-VIDEO_FORMAT = "bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]/best"
+VIDEO_FORMAT = "best[height<=720][ext=mp4]/best[height<=720]/best/bestvideo[height<=720]"
+MUXED_FORMAT = "best[height<=720]/best"
 # Decode self-contained video containers only. Playlist/concat demuxers can open additional inputs.
 INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist",
                  "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg,asf,h264,hevc,m4v,mjpeg"]
 
 
-def _download_video(url: str, directory: Path, opts: dict) -> Path:
+def _download_video(url: str, directory: Path, opts: dict, result, factory=YoutubeDL):
     def check_size(progress: dict) -> None:
         if (progress.get("downloaded_bytes") or 0) > MEDIA_LIMIT:
             raise DownloadError("The video exceeds the size limit.")
 
-    with YoutubeDL(opts | {"progress_hooks": [check_size], "outtmpl": str(directory / "video.%(ext)s")}) as ydl:
+    with factory(opts | {"progress_hooks": [check_size], "outtmpl": str(directory / "video.%(ext)s")}) as ydl:
         info = ydl.extract_info(url, download=True)
         if info:
             path = Path(ydl.prepare_filename(info))
             if path.resolve().parent == directory.resolve() and path.is_file() and 0 < path.stat().st_size <= MEDIA_LIMIT:
-                return path
+                if (duration := number(info.get("duration"))) is not None:
+                    result.metadata_duration_sec = duration
+                kind = "frames" if info.get("acodec") == "none" else (
+                    "audio" if info.get("vcodec", "none") == "none" else "video"
+                )
+                return path, kind
     raise OSError("No video within the size limit was downloaded.")
+
+
+def _remote_media(result, settings, use_cookie, client, resolver, downloader, kind, process,
+                  *, asr_download=None, x_fetch_json=None, douyin_resolver=None):
+    platform, url = result.platform, result.canonical_url
+
+    def attempt(cookie):
+        with tempfile.TemporaryDirectory(prefix="social-reader-") as directory:
+            tmp = Path(directory)
+
+            def direct(post, fetch):
+                result.auth_mode_used = post.auth_mode_used
+                result.warnings.extend(post.warnings)
+                if not post.ok:
+                    result.error = post.error
+                    return None
+                result.metadata_duration_sec = next(
+                    (m.duration_sec for m in post.media_urls if m.type == "video" and m.duration_sec is not None), None
+                )
+                return fetch(post, tmp, settings, client, resolver), "video"
+
+            def download():
+                if platform == "douyin" and not (asr_download and downloader):
+                    post = (douyin_resolver or resolve_douyin)(
+                        url, settings=settings, http_client=client, resolver=resolver, use_byo_cookie=cookie is not None,
+                    )
+                    return direct(post, download_douyin_video)
+                opts = options(settings, platform, cookie)
+                try:
+                    if asr_download:
+                        return downloader(url, tmp, opts) if downloader else asr_download(url, tmp, opts, result)
+                    fmt = {"video": MUXED_FORMAT, "frames": VIDEO_FORMAT, "audio": "bestaudio/best"}[kind]
+                    opts.update(format=fmt, skip_download=False, max_filesize=MEDIA_LIMIT, fixup="never")
+                    return downloader(url, tmp, opts) if downloader else _download_video(url, tmp, opts, result)
+                except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+                    if platform == "x" and downloader is None and cookie is None:
+                        post = resolve_x(url, settings=settings, fetch_json=x_fetch_json)
+                        if post.ok and any(m.type == "video" for m in post.media_urls):
+                            return direct(post, download_x_video)
+                    result.error = access_error(exc, platform, settings)
+                    return None
+
+            path = cached_media(result, settings, tmp, kind, download, enabled=downloader is None)
+            return process(path) if path else result
+
+    return with_cookie_access(platform, settings, use_cookie, result, attempt)
 
 
 def _binary(name: str, configured: str | None) -> str | None:
@@ -72,7 +127,7 @@ def _extract(ffmpeg: str, video: Path, output: Path, width: int, timestamp: floa
     if timestamp is not None:
         args += ["-ss", f"{timestamp:.3f}"]
     args += [*INPUT_OPTIONS, "-i", str(video.resolve()), "-map", "0:v:0", "-frames:v", str(count)]
-    scale = f"scale='min({width},iw)':-2"
+    scale = f"scale='min({width},iw)':-2" if width else "null"
     pattern = ["-q:v", "4", "-y", output.name]
     if timestamp is None:
         try:
@@ -112,7 +167,10 @@ def _compose_sheet(ffmpeg: str, frames: list[Path], output: Path, max_width: int
     n = len(frames)
     cols = math.ceil(math.sqrt(n))
     rows = math.ceil(n / cols)
-    tile_w = max(160, min(max_width // cols, 480))
+    padding = margin = 4
+    chrome_w = 2 * margin + (cols - 1) * padding
+    available_w = max(cols * 2, max_width - chrome_w)
+    tile_w = min(available_w // cols, 480)
     tile_w -= tile_w % 2
     first_size = _jpeg_size(frames[0])
     if first_size and first_size[0] > 0 and first_size[1] > 0:
@@ -129,7 +187,7 @@ def _compose_sheet(ffmpeg: str, frames: list[Path], output: Path, max_width: int
     vf = (
         f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
         f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black,"
-        f"tile={cols}x{rows}:padding=4:margin=4"
+        f"tile={cols}x{rows}:padding={padding}:margin={margin}"
     )
     _run(
         [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
@@ -158,12 +216,13 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
                   max_width: int, destination: Path, run_id: str, timeout: float,
                   start_sec: float | None, end_sec: float | None, contact_sheet: bool,
                   probe_duration: DurationProber | None, frame_extractor: FrameExtractor | None,
+                  ocr: bool, ocr_languages: list[str] | None, tesseract_path: str | None,
                   sheet_composer: SheetComposer | None) -> KeyframeResult:
     if ffprobe:
         try:
             duration = (probe_duration or _duration)(ffprobe, video, timeout)
             if duration and math.isfinite(duration) and duration > 0:
-                result.duration_sec = duration
+                result.duration_sec = result.media_duration_sec = duration
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
     if result.duration_sec is None:
@@ -172,33 +231,41 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
         raise UrlGuardError("invalid_input", "start_sec exceeds the video duration.")
     destination.mkdir(parents=True, exist_ok=True)
     extract = frame_extractor or _extract
+    # OCR sees native pixels before tiling, even for narrow contact sheets.
+    width = 0 if ocr and contact_sheet and not frame_extractor else max_width
     # Stage each run separately so concurrent calls and existing JPEGs cannot interfere.
     with tempfile.TemporaryDirectory(dir=destination) as stage:
         stage = Path(stage)
-        if result.duration_sec:
-            window_start = start_sec or 0.0
-            window_end = min(end_sec, result.duration_sec) if end_sec is not None else result.duration_sec
-            if window_end <= window_start:
-                raise UrlGuardError("invalid_input", "end_sec must be greater than start_sec.")
-            timestamps = [round(window_start + (window_end - window_start) * (i + 0.5) / count, 3) for i in range(count)]
+        with measure(result, "extract_ms"):
+            if result.duration_sec:
+                window_start = start_sec or 0.0
+                window_end = min(end_sec, result.duration_sec) if end_sec is not None else result.duration_sec
+                if window_end <= window_start:
+                    raise UrlGuardError("invalid_input", "end_sec must be greater than start_sec.")
+                timestamps = [round(window_start + (window_end - window_start) * (i + 0.5) / count, 3) for i in range(count)]
+                for i, t in enumerate(timestamps, 1):
+                    try:
+                        extract(ffmpeg, video, stage / f"frame-{i:02}.jpg", width, t, 1, timeout)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+            else:
+                timestamps = [None] * count
+                extract(ffmpeg, video, stage / "frame-%02d.jpg", width, start_sec, count, timeout)
+            extracted: list[tuple[int, float | None, Path, tuple[int, int]]] = []
             for i, t in enumerate(timestamps, 1):
-                try:
-                    extract(ffmpeg, video, stage / f"frame-{i:02}.jpg", max_width, t, 1, timeout)
-                except (OSError, subprocess.SubprocessError):
-                    continue
-        else:
-            timestamps = [None] * count
-            extract(ffmpeg, video, stage / "frame-%02d.jpg", max_width, start_sec, count, timeout)
-        extracted: list[tuple[int, float | None, Path, tuple[int, int]]] = []
-        for i, t in enumerate(timestamps, 1):
-            candidate = stage / f"frame-{i:02}.jpg"
-            if candidate.is_file() and (size := _jpeg_size(candidate)):
-                extracted.append((i, t, candidate, size))
-        if not extracted:
-            raise UrlGuardError("upstream_error", "FFmpeg produced no readable JPEG frames.")
+                candidate = stage / f"frame-{i:02}.jpg"
+                if candidate.is_file() and (size := _jpeg_size(candidate)):
+                    extracted.append((i, t, candidate, size))
+            if not extracted:
+                raise UrlGuardError("upstream_error", "FFmpeg produced no readable JPEG frames.")
+        if ocr:
+            with measure(result, "ocr_ms"):
+                read_frames([item[2] for item in extracted], result, _binary("tesseract", tesseract_path),
+                            ocr_languages, timeout)
         if contact_sheet:
             sheet_stage = stage / "contact-sheet.jpg"
-            (sheet_composer or _compose_sheet)(ffmpeg, [item[2] for item in extracted], sheet_stage, max_width, timeout)
+            with measure(result, "compose_ms"):
+                (sheet_composer or _compose_sheet)(ffmpeg, [item[2] for item in extracted], sheet_stage, max_width, timeout)
             sheet_size = _jpeg_size(sheet_stage) if sheet_stage.is_file() else None
             if not sheet_size:
                 raise UrlGuardError("upstream_error", "FFmpeg did not produce a readable contact sheet.")
@@ -221,13 +288,14 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
     return result
 
 
+@timed
 def extract_keyframes(
     url_or_local_path: str, *, count: int = 6, max_width: int = 1024, output_dir: str | None = None,
     start_sec: float | None = None, end_sec: float | None = None, contact_sheet: bool = False,
     use_byo_cookie: bool = False, settings: Settings | None = None, http_client: httpx.Client | None = None,
     resolver: Resolver | None = None, video_downloader: VideoDownloader | None = None,
     probe_duration: DurationProber | None = None, frame_extractor: FrameExtractor | None = None,
-    sheet_composer: SheetComposer | None = None,
+    sheet_composer: SheetComposer | None = None, ocr: bool = False, ocr_languages: list[str] | None = None,
 ) -> KeyframeResult:
     result = KeyframeResult(ok=False)
     try:
@@ -277,49 +345,19 @@ def extract_keyframes(
             raise UrlGuardError("invalid_input", "The output directory path is already a file.")
 
         def frames(video: Path) -> KeyframeResult:
-            return _write_frames(video, result, ffmpeg=ffmpeg, ffprobe=ffprobe, count=count, max_width=max_width,
-                                 destination=destination, run_id=run_id, timeout=max(30.0, settings.timeout_sec * 2),
-                                 start_sec=start_val, end_sec=end_val, contact_sheet=contact_sheet,
-                                 probe_duration=probe_duration, frame_extractor=frame_extractor,
-                                 sheet_composer=sheet_composer)
+            return _write_frames(
+                video, result, ocr=ocr, ocr_languages=ocr_languages, tesseract_path=settings.tesseract_path,
+                ffmpeg=ffmpeg, ffprobe=ffprobe, count=count, max_width=max_width, destination=destination,
+                run_id=run_id, timeout=max(30.0, settings.timeout_sec * 2), start_sec=start_val, end_sec=end_val,
+                contact_sheet=contact_sheet, probe_duration=probe_duration, frame_extractor=frame_extractor,
+                sheet_composer=sheet_composer,
+            )
 
         if not remote:
             return frames(video)
 
-        with tempfile.TemporaryDirectory(prefix="social-reader-video-") as directory:
-            tmp = Path(directory)
-            if platform == "douyin":
-                post = resolve_douyin(result.canonical_url, settings=settings, http_client=http_client,
-                                      resolver=resolver, use_byo_cookie=use_byo_cookie)
-                result.auth_mode_used = post.auth_mode_used
-                result.warnings.extend(post.warnings)
-                if not post.ok:
-                    result.error = post.error
-                    return result
-                return frames(download_douyin_video(post, tmp, settings, http_client, resolver))
-
-            def download(cookie: Path | None) -> KeyframeResult:
-                opts = options(settings, platform, cookie) | {
-                    "format": VIDEO_FORMAT, "skip_download": False, "max_filesize": MEDIA_LIMIT, "fixup": "never",
-                }
-                try:
-                    attempt_dir = tmp / ("authenticated" if cookie else "public")
-                    attempt_dir.mkdir(exist_ok=True)
-                    video = (video_downloader or _download_video)(result.canonical_url, attempt_dir, opts)
-                except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-                    if platform == "x" and video_downloader is None and cookie is None:
-                        post = resolve_x(result.canonical_url, settings=settings)
-                        if post.ok and any(m.type == "video" for m in post.media_urls):
-                            try:
-                                video = download_x_video(post, attempt_dir, settings, http_client, resolver)
-                                return frames(video)
-                            except UrlGuardError as fallback:
-                                result.warnings.extend(filter(None, [fallback.message, fallback.hint]))
-                    result.error = access_error(exc, platform, settings)
-                    return result
-                return frames(video)
-
-            return with_cookie_access(platform, settings, use_byo_cookie, result, download)
+        return _remote_media(result, settings, use_byo_cookie, http_client, resolver, video_downloader,
+                             "frames", frames)
     except UrlGuardError as exc:
         hint = "Use resolve_link to inspect the image URLs directly." if "image note" in exc.message else None
         result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint or hint)

@@ -70,6 +70,27 @@ def test_resolve_metadata(date_field):
     assert result.auth_mode_used == "no_login"
 
 
+def test_resolve_compacts_many_formats_and_thumbnails():
+    def extract(*_):
+        return {
+            "title": "Many formats", "duration": 180,
+            "formats": [
+                {"url": "https://media.example/sb.mhtml", "ext": "mhtml", "vcodec": "none", "acodec": "none"},
+                *[{"url": f"https://media.example/v{h}", "width": h * 16 // 9, "height": h} for h in (360, 720, 1080)],
+                *[{"url": f"https://media.example/a{b}", "vcodec": "none", "abr": b} for b in (64, 128, 160)],
+            ],
+            "thumbnails": [{"url": f"https://img.example/t{w}", "width": w, "height": w * 9 // 16} for w in (160, 320, 1280)],
+        }
+
+    result = youtube.resolve_youtube(CANONICAL, ytdlp_extract=extract)
+    assert result.ok
+    assert [(m.type, m.url, m.height) for m in result.media_urls] == [
+        ("video", "https://media.example/v1080", 1080),
+        ("audio", "https://media.example/a160", None),
+        ("image", "https://img.example/t1280", 720),
+    ]
+
+
 @pytest.mark.parametrize(("message", "code"), [
     ("Video unavailable. This video has been removed.", "not_found"),
     ("Sign in to confirm you’re not a bot.", "auth_required"),
