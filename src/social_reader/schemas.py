@@ -9,6 +9,8 @@ _WORD_OR_CJK_RE = re.compile(r"[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af
 
 Platform = Literal["douyin", "x", "bilibili", "youtube", "unknown"]
 KeyframePlatform = Platform | Literal["local"]
+SearchPlatform = Literal["douyin", "x"]
+SearchProvider = Literal["auto", "searxng", "api", "ddg", "bing", "sidecar"]
 ErrorCode = Literal[
     "invalid_input",
     "unsupported_domain",
@@ -230,6 +232,28 @@ class ReadResult(BaseModel):
     transcript: TranscriptResult | None
     keyframes: KeyframeResult | None
     timings_ms: dict[str, int]
+
+
+class SearchHit(BaseModel):
+    url: str
+    canonical_url: str
+    video_id: str | None = None
+    title: str | None = None
+    snippet: str | None = None
+    source: str
+    resolved: ResolveResult | None = None
+
+
+class SearchResult(BaseModel):
+    ok: bool = True
+    platform: SearchPlatform
+    query: str
+    provider_used: str | None = None
+    expanded_queries: list[str] = Field(default_factory=list)
+    hits: list[SearchHit] = Field(default_factory=list)
+    timings_ms: dict[str, int] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    error: ErrorInfo | None = None
 
 
 def output_payload(result, lean=False):

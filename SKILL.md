@@ -13,6 +13,7 @@ Use `social-reader` (MCP tools or `social-reader` CLI) in a **text-first, token-
    - On VAD `no_transcript` (music/visual-only video), pivot immediately to `extract_keyframes(contact_sheet=true)` (add `ocr=true` / `--ocr --ocr-lang zh` with external Tesseract for dense burned-in text or text-only agents).
 3. **`extract_keyframes` / `social-reader keyframes` only when visuals matter**: Defaults to `contact_sheet=true` (1 tiled JPEG grid, saving ~75–83% vision tokens). Use `start_sec`/`end_sec` on long videos. Keep one MCP process to reuse loaded Whisper models and temporary downloads (300 s TTL; `SOCIAL_READER_MEDIA_CACHE_TTL=0` disables caching).
 4. **`extract_audio` / `social-reader audio` for BGM / beat sync**: Defaults to compact summary (`estimated_bpm`, `beat_count`, `scene_cut_count`, `av_sync_ratio`, `pacing_summary`); set `include_events=true` / `--events` or `include_audio=true` (≤5 MB MP3) only when needed.
+5. **`search_social_links` / `social-reader search <douyin|x> "<query>"` for login-free discovery**: Finds public Douyin or X links via search engines (SearXNG, Search API, DuckDuckGo HTML, or Bing RSS) or an explicit opt-in sidecar without login or signature cracking; pass `resolve=true` (`--resolve`) to enrich hits with metadata or `--expand-sug` for lightweight Douyin query expansion.
 
 Run `social-reader doctor --cloud` to check tools and network flags. Use `--cloud` only for trusted environment proxies and system CAs. Add `--allow-fake-ip` separately only on trusted Fake-IP VMs.
 

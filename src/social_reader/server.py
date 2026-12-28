@@ -17,6 +17,7 @@ from .audio import extract_audio as read_audio
 from .config import Settings
 from .keyframes import extract_keyframes as read_keyframes
 from .schemas import output_payload
+from .search import search_social as run_search
 from .transcript import get_transcript as read_transcript
 from .url_guard import UrlGuardError, guarded_public_image_bytes
 
@@ -204,6 +205,33 @@ def extract_audio(
         except OSError:
             result.warnings.append("The extracted audio file could not be read for embedding.")
     return _tool_result(result.model_dump(mode="json"), blocks)
+
+
+@mcp.tool()
+def search_social_links(
+    platform: Literal["douyin", "x"],
+    query: str,
+    limit: SkipValidation[int] = 10,
+    resolve: bool = False,
+    provider: Literal["auto", "searxng", "ddg", "bing", "api", "sidecar"] = "auto",
+    expand_sug: bool = False,
+    lean: bool = False,
+) -> CallToolResult:
+    """Search public Douyin or X/Twitter links without login using the 3-layer search pipeline.
+
+    Discovers public post links via search engines (SearXNG, Search API, DuckDuckGo HTML, or Bing RSS)
+    or an explicit opt-in sidecar, normalizes and deduplicates URLs, and optionally resolves each hit's
+    metadata when resolve=True. Set expand_sug=True for lightweight Douyin query expansion.
+    """
+    result = run_search(
+        platform,
+        query,
+        limit=limit,
+        resolve=resolve,
+        provider=provider,
+        expand_sug=expand_sug,
+    )
+    return _tool_result(output_payload(result, lean))
 
 
 def main() -> None:

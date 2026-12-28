@@ -22,6 +22,8 @@ from social_reader.schemas import (
     KeyframeItem,
     KeyframeResult,
     ResolveResult,
+    SearchHit,
+    SearchResult,
     TranscriptResult,
     TranscriptSegment,
 )
@@ -58,12 +60,21 @@ def test_tool_invocation_and_registration(monkeypatch):
 
     monkeypatch.setattr(server, "read_transcript", mock_transcript)
 
+    def mock_search(platform, query, *, limit, resolve, provider, expand_sug):
+        assert (platform, query, limit, resolve, provider, expand_sug) == ("x", "openai", 5, False, "auto", False)
+        return SearchResult(
+            platform="x", query="openai", provider_used="ddg",
+            hits=[SearchHit(url="https://x.com/i/status/20", canonical_url="https://x.com/i/status/20", video_id="20", source="ddg")],
+        )
+
+    monkeypatch.setattr(server, "run_search", mock_search)
+
     async def run_session():
         if create_connected_server_and_client_session is not None:
             async with create_connected_server_and_client_session(mcp) as client:
                 tools = await client.list_tools()
                 assert {tool.name for tool in tools.tools} == {
-                    "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
+                    "resolve_link", "get_transcript", "extract_keyframes", "extract_audio", "search_social_links",
                 }
                 response = await client.call_tool(
                     "resolve_link", {"url_or_text": "Read https://x.com/a/status/123.", "include_thread": True}
@@ -76,16 +87,21 @@ def test_tool_invocation_and_registration(monkeypatch):
                 response = await client.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3", "languages": ["en"]})
                 assert not _is_error(response)
                 assert _structured(response)["full_text"] == "A caption"
+                sr = await client.call_tool("search_social_links", {"platform": "x", "query": "openai", "limit": 5})
+                assert not _is_error(sr)
+                assert _structured(sr)["hits"][0]["video_id"] == "20"
         else:
             tools = await mcp.list_tools()
             assert {tool.name for tool in tools} == {
-                "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
+                "resolve_link", "get_transcript", "extract_keyframes", "extract_audio", "search_social_links",
             }
             reply = server.resolve_link("Read https://x.com/a/status/123.", include_thread=True)
             result = _structured(reply)
             assert set(result) == SCHEMA_KEYS and result["ok"] is True and result["text_content"] == "A post"
             tr = server.get_transcript("yt:Ab1_CD2-ef3", languages=["en"])
             assert _structured(tr)["full_text"] == "A caption"
+            sr = server.search_social_links("x", "openai", limit=5)
+            assert _structured(sr)["hits"][0]["video_id"] == "20"
 
     asyncio.run(run_session())
 
@@ -104,7 +120,7 @@ def test_stdio_tool_registration(tmp_path):
             async with ClientSession(reader, writer) as client:
                 await client.initialize()
                 assert {tool.name for tool in (await client.list_tools()).tools} == {
-                    "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
+                    "resolve_link", "get_transcript", "extract_keyframes", "extract_audio", "search_social_links",
                 }
                 lean = await client.call_tool("resolve_link", {"url_or_text": "invalid", "lean": True})
                 lean_data = _structured(lean)
@@ -116,6 +132,8 @@ def test_stdio_tool_registration(tmp_path):
                 assert not _is_error(kf) and _structured(kf)["error"]["code"] == "invalid_input"
                 au = await client.call_tool("extract_audio", {"url_or_local_path": ""})
                 assert not _is_error(au) and _structured(au)["error"]["code"] == "invalid_input"
+                sr = await client.call_tool("search_social_links", {"platform": "douyin", "query": "   "})
+                assert not _is_error(sr) and _structured(sr)["error"]["code"] == "invalid_input"
 
     asyncio.run(run_session())
 

@@ -63,6 +63,11 @@ class Settings:
     use_system_certs: bool = False
     media_cache_ttl_sec: float = 300.0
     tesseract_path: str | None = None
+    searxng_url: str | None = None
+    search_api_key: str | None = None
+    search_api_provider: str = "tavily"
+    douyin_search_path: str = "/api/douyin/search"
+    x_search_api_url: str | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.media_cache_ttl_sec) or self.media_cache_ttl_sec < 0:
@@ -79,30 +84,44 @@ class Settings:
         object.__setattr__(self, "asr_cpu_threads", max(0, int(self.asr_cpu_threads or 0)))
         object.__setattr__(self, "asr_max_concurrent", max(1, min(8, int(self.asr_max_concurrent or 1))))
         object.__setattr__(self, "ocr_max_workers", max(1, min(6, int(self.ocr_max_workers or 2))))
-        base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
-        if base_url:
-            try:
-                parts = urlsplit(base_url)
-                if (
-                    parts.scheme not in {"http", "https"}
-                    or not parts.hostname
-                    or parts.port == 0
-                    or parts.username is not None
-                    or parts.password is not None
-                    or parts.query
-                    or parts.fragment
-                    or any(char.isspace() or ord(char) < 32 or char in "\\?#\x7f" for char in base_url)
-                ):
-                    raise ValueError
-            except ValueError:
-                raise ValueError(
-                    "DOUYIN_API_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment."
-                ) from None
-        object.__setattr__(self, "douyin_api_base_url", base_url)
-        token = (self.douyin_api_token or "").strip() or None
-        if token and any(ord(char) < 32 or ord(char) == 127 for char in token):
-            raise ValueError("DOUYIN_API_TOKEN must not contain control characters.")
-        object.__setattr__(self, "douyin_api_token", token)
+        for attr, env_name in (
+            ("douyin_api_base_url", "DOUYIN_API_BASE_URL"),
+            ("searxng_url", "SOCIAL_READER_SEARXNG_URL"),
+            ("x_search_api_url", "SOCIAL_READER_X_SEARCH_API_URL"),
+        ):
+            base_url = (getattr(self, attr) or "").strip().rstrip("/") or None
+            if base_url:
+                try:
+                    parts = urlsplit(base_url)
+                    if (
+                        parts.scheme not in {"http", "https"}
+                        or not parts.hostname
+                        or parts.port == 0
+                        or parts.username is not None
+                        or parts.password is not None
+                        or parts.query
+                        or parts.fragment
+                        or any(char.isspace() or ord(char) < 32 or char in "\\?#\x7f" for char in base_url)
+                    ):
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(
+                        f"{env_name} must be an HTTP(S) base URL without credentials, query, or fragment."
+                    ) from None
+            object.__setattr__(self, attr, base_url)
+        for attr, env_name in (("douyin_api_token", "DOUYIN_API_TOKEN"), ("search_api_key", "SOCIAL_READER_SEARCH_API_KEY")):
+            token = (getattr(self, attr) or "").strip() or None
+            if token and any(ord(char) < 32 or ord(char) == 127 for char in token):
+                raise ValueError(f"{env_name} must not contain control characters.")
+            object.__setattr__(self, attr, token)
+        search_provider = (self.search_api_provider or "tavily").strip().lower()
+        if search_provider not in {"tavily", "serper", "brave", "bing"}:
+            raise ValueError("SOCIAL_READER_SEARCH_API_PROVIDER must be one of tavily, serper, brave, bing.")
+        object.__setattr__(self, "search_api_provider", search_provider)
+        search_path = (self.douyin_search_path or "/api/douyin/search").strip()
+        if not search_path.startswith("/") or any(char.isspace() or ord(char) < 32 or char in "\\?#\x7f" for char in search_path):
+            raise ValueError("SOCIAL_READER_DOUYIN_SEARCH_PATH must be a valid URL path starting with '/'.")
+        object.__setattr__(self, "douyin_search_path", search_path)
         for field in ("douyin_proxy", "x_proxy", "bilibili_proxy", "youtube_proxy"):
             object.__setattr__(self, field, (getattr(self, field) or "").strip() or None)
         timeout = self.timeout_sec if math.isfinite(self.timeout_sec) else 30.0
@@ -185,4 +204,9 @@ class Settings:
             asr_cpu_threads=asr_cpu_threads,
             asr_max_concurrent=asr_max_concurrent,
             ocr_max_workers=ocr_max_workers,
+            searxng_url=env.get("SOCIAL_READER_SEARXNG_URL") or None,
+            search_api_key=env.get("SOCIAL_READER_SEARCH_API_KEY") or None,
+            search_api_provider=env.get("SOCIAL_READER_SEARCH_API_PROVIDER") or "tavily",
+            douyin_search_path=env.get("SOCIAL_READER_DOUYIN_SEARCH_PATH") or "/api/douyin/search",
+            x_search_api_url=env.get("SOCIAL_READER_X_SEARCH_API_URL") or None,
         )

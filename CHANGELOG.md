@@ -2,6 +2,16 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **3-layer login-free search for Douyin & X (`search/`, `cli.py`, `server.py`, `schemas.py`, `config.py`)**:
+  - Added CLI subcommand `social-reader search <douyin|x> "<query>"` (`--limit`, `--resolve`, `--provider auto|searxng|ddg|bing|api|sidecar`, `--expand-sug`, `--lean`, `--total-timeout`, `--cloud`, `--allow-fake-ip`, `--progress`) and 5th MCP tool `search_social_links`.
+  - **Layer 1 (Default discovery)**: Supports self-hosted SearXNG (`SOCIAL_READER_SEARXNG_URL`), Search API (`SOCIAL_READER_SEARCH_API_KEY` + `SOCIAL_READER_SEARCH_API_PROVIDER=tavily|serper|brave|bing`), and zero-key DuckDuckGo HTML / Bing public RSS fallback, with strict domain allowlist filtering, canonical URL normalization, deduplication, `@handle` support on X, and bounded 3-worker `--resolve` respecting `_deadline.py` budgets.
+  - **Layer 2 (Explicit opt-in sidecar)**: Supports `DOUYIN_API_BASE_URL` + `SOCIAL_READER_DOUYIN_SEARCH_PATH` (`/api/douyin/search`) and `SOCIAL_READER_X_SEARCH_API_URL`, strictly checked via `url_guard.py`, with automatic warning and fallback to Layer 1 on 403/412/timeout.
+  - **Layer 3 (Lightweight query expansion)**: `--expand-sug` calls the unauthenticated Douyin suggest endpoint with a 3s cap and soft-fails to `warnings` without blocking main search.
+- **Offline test coverage (`tests/test_search.py`, `tests/test_server.py`)**: Added full offline MockTransport tests for all providers, SSRF blocking, Douyin/X normalization & dedup, sidecar fallback, `--expand-sug` soft-fail, bounded `--resolve` partial timeout, CLI, and 5-tool MCP registration.
+
 ## [0.2.11] - 2026-12-28
 
 ### Fixed

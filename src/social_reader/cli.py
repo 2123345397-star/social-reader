@@ -21,7 +21,8 @@ from ._media_cache import remember_lookup
 from .config import CA_ENV, Settings
 from .keyframes import _binary, extract_keyframes
 from .ocr import _installed, _tsv_capable
-from .schemas import AudioResult, ErrorInfo, KeyframeResult, ReadResult, ResolveResult, TranscriptResult, output_payload
+from .schemas import AudioResult, ErrorInfo, KeyframeResult, ReadResult, ResolveResult, SearchResult, TranscriptResult, output_payload
+from .search import search_social
 from .transcript import _disable_asr_telemetry, _native_stdout_to_stderr, get_transcript
 from .url_guard import UrlGuardError, classify_network_error
 
@@ -67,8 +68,16 @@ def _build_parser() -> argparse.ArgumentParser:
     read.add_argument("--keyframes-on-no-speech", action="store_true", help="Sample if transcription fails.")
     _speech_options(read)
     _frame_options(read, sheet=True)
+    p_search = sub.add_parser("search", help="Search public Douyin or X posts via login-free 3-layer discovery.")
+    p_search.add_argument("platform", choices=("douyin", "x"), help="Target platform: douyin or x.")
+    p_search.add_argument("query", help="Search keywords or @handle.")
+    p_search.add_argument("--limit", type=int, default=10, help="Maximum number of hits (1-20, default 10).")
+    p_search.add_argument("--resolve", action="store_true", help="Resolve each hit's metadata via social-reader adapters.")
+    p_search.add_argument("--provider", choices=("auto", "searxng", "ddg", "bing", "api", "sidecar"), default="auto", help="Search provider (default auto).")
+    p_search.add_argument("--expand-sug", action="store_true", help="Enable lightweight unauthenticated Douyin suggest query expansion.")
+
     doctor = sub.add_parser("doctor", help="Check local tools and sanitized cloud settings.")
-    for command in (p_resolve, p_transcript, p_frames, p_audio, read, doctor):
+    for command in (p_resolve, p_transcript, p_frames, p_audio, read, p_search, doctor):
         command.add_argument("--cloud", action="store_true", help="Trust environment proxies and system CAs.")
         command.add_argument("--allow-fake-ip", action="store_true", help="Trust Fake-IP DNS in 198.18.0.0/15.")
         if command != doctor:
@@ -77,7 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
             command.add_argument("--resolve-timeout", type=_seconds, help="Metadata resolve stage cap in seconds (default 15).")
             command.add_argument("--subtitles-timeout", type=_seconds, help="Subtitles lookup/download stage cap in seconds (default 20).")
             command.add_argument("--progress", action="store_true", help="Report stage timings to stderr.")
-    for command in (p_resolve, p_frames, read):
+    for command in (p_resolve, p_frames, read, p_search):
         command.add_argument("--lean", action="store_true", help="Omit nulls and redundant sheet metadata.")
     return parser
 
@@ -215,9 +224,17 @@ def _call(args, name, func, timings):
             error = classify_network_error(exc, label=name)
             if error.code == "upstream_error":
                 error = ErrorInfo(code="upstream_error", message=f"Could not complete {name}.")
-        model = {"resolve": ResolveResult, "transcript": TranscriptResult,
-                 "keyframes": KeyframeResult, "audio": AudioResult}[name]
-        result = model(ok=False, platform="unknown", error=error)
+        if name == "search":
+            result = SearchResult(
+                ok=False,
+                platform=getattr(args, "platform", "douyin"),
+                query=getattr(args, "query", ""),
+                error=error,
+            )
+        else:
+            model = {"resolve": ResolveResult, "transcript": TranscriptResult,
+                     "keyframes": KeyframeResult, "audio": AudioResult}[name]
+            result = model(ok=False, platform="unknown", error=error)
     elapsed = round((perf_counter() - started) * 1000)
     timings[name + "_ms"] = elapsed
     code = "ok"
@@ -260,6 +277,8 @@ def _execute(args):
         timings.setdefault("keyframes_ms", 0)
         timings["total_ms"] = round((perf_counter() - started) * 1000)
         return _read_result(args, post, speech, frames, timings)
+    if args.command == "search":
+        return _call(args, "search", lambda: _search(args), timings)
     source = args.url_or_id if args.command == "transcript" else args.url_or_local_path
     func = {"transcript": _speech, "keyframes": _frames, "audio": _audio}[args.command]
     return _call(args, args.command, lambda: func(args, source), timings)
@@ -383,6 +402,18 @@ def _frames(args, source):
             **({"ocr_debug": True} if getattr(args, "ocr_debug", False) else {})} if args.ocr else {}),
         output_dir=args.out,
         use_byo_cookie=args.byo_cookie, settings=args.settings,
+    )
+
+
+def _search(args):
+    return search_social(
+        args.platform,
+        args.query,
+        limit=args.limit,
+        resolve=args.resolve,
+        provider=args.provider,
+        expand_sug=args.expand_sug,
+        settings=args.settings,
     )
 
 

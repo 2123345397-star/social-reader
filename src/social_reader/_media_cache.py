@@ -116,6 +116,8 @@ def timed(func):
         if isinstance(result, ResolveResult):
             result.timings_ms["resolve_ms"] = result.timings_ms["total_ms"]
             return result
+        if not hasattr(result, "metadata_duration_sec"):
+            return result
         meta, actual = result.metadata_duration_sec, result.media_duration_sec
         if meta is not None and actual is not None and abs(meta - actual) >= 1:
             result.warnings.append(f"Metadata duration ({meta:.2f}s) differs from probed media duration ({actual:.2f}s).")
