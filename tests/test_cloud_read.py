@@ -831,3 +831,102 @@ def test_guarded_media_download_retries_transient_500(tmp_path, monkeypatch):
             timeout=5.0, max_redirects=2, headers={}, client=client, resolver=lambda _: ["8.8.8.8"],
         )
     assert attempts[0] == 2 and out.read_bytes() == b"ok-video"
+
+
+def test_ocr_auto_scans_full_frame_for_top_title(tmp_path, monkeypatch):
+    frame = tmp_path / "slide.jpg"
+    frame.write_bytes(b"x" * 200)
+    filters = []
+
+    def fake_run(args, **kwargs):
+        if args[0] == "ffmpeg":
+            filters.append(args[args.index("-vf") + 1])
+            Path(args[-1]).write_bytes(b"img")
+            return NS(stdout=b"", stderr=b"", returncode=0)
+        if args[1] == "--list-langs":
+            return NS(stdout=b"eng", stderr=b"", returncode=0)
+        if "crop" in filters[-1]:
+            tsv = (
+                "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+                "5\t1\t1\t1\t1\t1\t10\t10\t80\t20\t95\tSecondary\n"
+                "5\t1\t1\t1\t1\t2\t95\t10\t80\t20\t96\tcaption\n"
+            ).encode()
+        else:
+            tsv = (
+                "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+                "5\t1\t1\t1\t1\t1\t10\t10\t80\t20\t97\tPRIMARY\n"
+                "5\t1\t1\t1\t1\t2\t95\t10\t110\t20\t96\tEXPLANATION\n"
+                "5\t1\t1\t1\t2\t1\t10\t40\t80\t20\t95\tSecondary\n"
+                "5\t1\t1\t1\t2\t2\t95\t40\t80\t20\t96\tcaption\n"
+            ).encode()
+        return NS(stdout=tsv, stderr=b"", returncode=0)
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    res = KeyframeResult()
+    ocr.read_frames([(1, 1.0, frame, None)], res, "test-ocr", ["en"], 5, "ffmpeg", "auto")
+    assert "PRIMARY EXPLANATION" in res.ocr_text
+    assert "Secondary caption" in res.ocr_text
+    assert res.ocr_metrics["scan_coverage"] == "full_frame"
+    assert res.ocr_metrics["confidence_pass_word_ratio"] == 1.0
+    assert res.ocr_metrics["accepted_word_ratio"] == 1.0
+
+
+def test_ocr_word_retention_splits_conf_pass_and_accepted():
+    tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t10\t10\t30\t20\t98\teS\n"
+        "5\t1\t1\t1\t1\t2\t45\t10\t30\t20\t98\tio\n"
+    )
+    accepted, _, noise, has_tsv, total_w, conf_w, acc_w = ocr._lines_detailed(tsv)
+    assert has_tsv and accepted == [] and noise == 1.0
+    assert total_w == 2 and conf_w == 2 and acc_w == 0
+
+
+def test_no_speech_vad_keeps_metrics_and_tiny_medium_not_reliable(monkeypatch, tmp_path, capsys):
+    class Samples(list):
+        min = max = lambda self: 0.2
+
+    clip = tmp_path / "silent.mp4"
+    clip.write_bytes(b"audio")
+    monkeypatch.setattr(transcript, "_decode_audio", lambda *_: Samples([1] * 160000))
+    monkeypatch.setattr(transcript, "_speech_seconds", lambda *_: 0.12)
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=None))
+    res = transcript.get_transcript(str(clip), allow_local_asr=True)
+    assert res.asr_status == "no_speech_vad" and res.asr_metrics is not None
+    assert res.asr_metrics["speech_seconds"] == 0.12
+    assert res.asr_metrics["asr_skipped_reason"] == "no_speech_vad"
+    assert res.asr_metrics["model_confidence"] == "none"
+
+    url = "https://www.bilibili.com/video/BV1xx411c7mD"
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="bilibili", id="BV1xx411c7mD", canonical_url=url))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(
+        platform="bilibili", ok=True, source="local_asr", full_text="CBOW text",
+        asr_metrics={"model": "tiny", "model_confidence": "medium", "quality": "medium", "avg_logprob": -0.641},
+    ))
+    assert cli.main(["read", url, "--asr", "--fast"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] and data["content_read"]
+    assert data["transcript_confidence"] == "medium"
+    assert data["reliable_transcript_available"] is False
+    assert data["quality_summary"]["reliable_transcript_available"] is False
+
+
+def test_subtitle_timeout_timings_preserved_and_rate_limit_skip_reason(monkeypatch, capsys):
+    url = "https://www.youtube.com/watch?v=Rww7zst5XhA"
+    monkeypatch.setattr(transcript, "fetch_youtube_subtitles", lambda *a, **kw: TranscriptResult(
+        ok=False, platform="youtube", id="Rww7zst5XhA",
+        error=ErrorInfo(code="rate_limited", message="YouTube is rate limiting requests (HTTP 429)."),
+    ))
+    tr = transcript.get_transcript(url, allow_local_asr=True)
+    assert tr.error.code == "rate_limited"
+    assert "subtitles_queue_ms" in tr.timings_ms
+    assert "subtitles_worker_wait_ms" in tr.timings_ms
+
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="youtube", id="Rww7zst5XhA", canonical_url=url))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(
+        ok=False, platform="youtube", id="Rww7zst5XhA", subtitle_status="rate_limited", asr_status="skipped",
+        error=ErrorInfo(code="rate_limited", message="rate limited"),
+    ))
+    assert cli.main(["read", url, "--asr"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["stages"]["asr"] == "skipped_due_to_rate_limit"

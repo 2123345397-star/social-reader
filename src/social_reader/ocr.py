@@ -101,19 +101,19 @@ def _meaningful(line: str) -> bool:
     return bool(coherent) or len(short_ok) >= 2
 
 
-def _lines_detailed(output: str, size=None) -> tuple[list[tuple[str, float | None]], list[str], float, bool, int, int]:
+def _lines_detailed(output: str, size=None) -> tuple[list[tuple[str, float | None]], list[str], float, bool, int, int, int]:
     rows = output.splitlines()
     if not rows or not rows[0].startswith("level\tpage_num\t"):
         raw = [" ".join(line.split()) for line in rows if line.strip()]
         # Never fabricate synthetic confidence (e.g. 85.0) when Tesseract did not return TSV.
         accepted = [(line, None) for line in raw if _meaningful(line)]
         noise = 0.0 if not raw else (len(raw) - len(accepted)) / len(raw)
-        return accepted, raw, noise, False, 0, 0
+        return accepted, raw, noise, False, 0, 0, 0
     lines: dict[tuple[str, ...], str] = {}
     scores: dict[tuple[str, ...], list[float]] = {}
     raw_lines: dict[tuple[str, ...], str] = {}
     total_words = 0
-    retained_words = 0
+    conf_pass_words = 0
     for row in rows[1:]:
         fields = row.split("\t", 11)
         if len(fields) != 12 or fields[0] != "5":
@@ -135,19 +135,21 @@ def _lines_detailed(output: str, size=None) -> tuple[list[tuple[str, float | Non
                 continue
         except ValueError:
             continue
-        retained_words += 1
+        conf_pass_words += 1
         scores.setdefault(key, []).append(confidence)
         prev = lines.get(key, "")
         space = " " if prev and not (_CJK.match(prev[-1]) or _CJK.match(word)) else ""
         lines[key] = prev + space + word
     accepted: list[tuple[str, float | None]] = []
+    accepted_words = 0
     for key, line in lines.items():
         avg_conf = sum(scores[key]) / len(scores[key])
         if avg_conf >= 60.0 and _meaningful(line):
             accepted.append((line, avg_conf))
+            accepted_words += len(scores[key])
     raw_list = list(raw_lines.values())
     noise = 0.0 if not raw_list else max(0.0, (len(raw_list) - len(accepted)) / len(raw_list))
-    return accepted, raw_list, noise, True, total_words, retained_words
+    return accepted, raw_list, noise, True, total_words, conf_pass_words, accepted_words
 
 
 def _lines(output, size=None):
@@ -227,28 +229,40 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
             err = (completed.stderr or b"").decode("utf-8", errors="replace").lower()
             if any(msg in err for msg in ("error opening data file", "failed loading language",
                                           "could not load any languages", "couldn't load any languages")):
-                return None, [], 0.0, False, 0, 0, mode, _missing([c for c in codes if c in err] or codes)
+                return None, [], 0.0, False, 0, 0, 0, mode, _missing([c for c in codes if c in err] or codes)
             if not completed.returncode:
-                accepted, raw, noise, has_tsv, tot_w, ret_w = _lines_detailed(
+                accepted, raw, noise, has_tsv, tot_w, conf_w, acc_w = _lines_detailed(
                     completed.stdout.decode("utf-8", errors="replace"),
                     _jpeg_size(frame) if frame.is_file() else None,
                 )
                 warn = None
                 if not has_tsv and (accepted or "read_params_file" in err or "can't open tsv" in err):
                     warn = "Tesseract did not emit TSV confidence data; OCR confidence is unavailable."
-                return accepted, raw, noise, has_tsv, tot_w, ret_w, mode, warn
+                return accepted, raw, noise, has_tsv, tot_w, conf_w, acc_w, mode, warn
         except (OSError, subprocess.CalledProcessError):
             pass
-        return [], [], 0.0, False, 0, 0, mode, "OCR failed. Check Tesseract language data or read the contact sheet directly."
+        return [], [], 0.0, False, 0, 0, 0, mode, "OCR failed. Check Tesseract language data or read the contact sheet directly."
 
     def read(frame):
         first = recognize(frame, "subtitle" if region == "auto" else region, "6")
-        if region != "auto" or first[0] is None or first[0] or (first[7] and "TSV" not in first[7]):
+        if region != "auto" or first[0] is None or (first[8] and "TSV" not in first[8]):
             return first
-        # In auto mode, try full frame (PSM 6) first; if still empty, try narrow single-line subtitle (PSM 7) or sparse full (PSM 11).
+        # In auto mode, always scan full frame (PSM 6) so upper-half titles are never missed when bottom captions exist.
         full = recognize(frame, "full", "6")
-        if full[0] is None or full[0]:
+        if full[0] is None:
             return full
+        if full[0]:
+            if not first[0]:
+                return full
+            # Merge any subtitle-only lines missing from full frame, keeping full-frame order (top titles first).
+            merged = list(full[0])
+            for line, conf in first[0]:
+                if not any(SequenceMatcher(None, line, existing).ratio() >= 0.92 for existing, _ in merged):
+                    merged.append((line, conf))
+            return (merged, full[1] or first[1], full[2], full[3] or first[3],
+                    full[4], full[5], full[6], "full", full[8] or first[8])
+        if first[0]:
+            return first
         narrow = recognize(frame, "subtitle_narrow", "7")
         if narrow[0]:
             return narrow
@@ -258,15 +272,19 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
     per_frame = []
     successful = 0
     total_tsv_words = 0
-    retained_tsv_words = 0
+    conf_pass_tsv_words = 0
+    accepted_tsv_words = 0
+    used_modes: set[str] = set()
     workers = max(1, min(max_workers, len(frames) or 1, os.cpu_count() or 2))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = [pool.submit(copy_context().run, read, frame[2]) for frame in frames]
         for (index, timestamp, _, _), job in zip(frames, jobs):
-            accepted, raw, noise, has_tsv, tot_w, ret_w, used_mode, warning = job.result()
+            accepted, raw, noise, has_tsv, tot_w, conf_w, acc_w, used_mode, warning = job.result()
             successful += (warning is None or "TSV" in warning)
             total_tsv_words += tot_w
-            retained_tsv_words += ret_w
+            conf_pass_tsv_words += conf_w
+            accepted_tsv_words += acc_w
+            used_modes.add(used_mode)
             if warning and warning not in result.warnings:
                 result.warnings.append(warning)
             if accepted is None:
@@ -345,14 +363,23 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
         mean_noise = total_noise / len(per_frame) if per_frame else 0.0
         readable_ratio = round(readable / n_frames, 3)
         high_ratio = round(high_frames / n_frames, 3)
-        retained_ratio = round(retained_tsv_words / total_tsv_words, 3) if total_tsv_words > 0 else None
+        conf_pass_ratio = round(conf_pass_tsv_words / total_tsv_words, 3) if total_tsv_words > 0 else None
+        accepted_ratio = round(accepted_tsv_words / total_tsv_words, 3) if total_tsv_words > 0 else None
+        scan_coverage = (
+            "full_frame" if "full" in used_modes else
+            "subtitle_only" if used_modes <= {"subtitle", "subtitle_narrow"} else
+            "mixed"
+        )
         result.ocr_metrics = {
             "readable_frame_ratio": readable_ratio,
             "high_quality_frame_ratio": high_ratio,
-            "retained_word_ratio": retained_ratio,
+            "confidence_pass_word_ratio": conf_pass_ratio,
+            "accepted_word_ratio": accepted_ratio,
+            "retained_word_ratio": accepted_ratio,
+            "scan_coverage": scan_coverage,
             "avg_confidence": round(overall_conf, 1) if overall_conf is not None else None,
         }
-        retention_ok = retained_ratio is None or retained_ratio >= 0.45
+        retention_ok = accepted_ratio is None or accepted_ratio >= 0.45
         if not readable:
             result.ocr_quality = "none"
         elif overall_conf is None:

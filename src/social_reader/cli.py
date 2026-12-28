@@ -296,6 +296,8 @@ def _read_result(args, post, speech, frames, timings):
             stages["asr"] = status(speech)
         elif status(speech) == "timeout" and speech.subtitle_status == "skipped":
             stages["asr" if args.no_subtitles and args.asr else "subtitles"] = "timeout"
+        elif args.asr and speech.asr_status == "skipped" and speech.subtitle_status == "rate_limited":
+            stages["asr"] = "skipped_due_to_rate_limit"
     if frames and args.ocr:
         stages["ocr"] = "ok" if frames.ocr_text else frames.ocr_quality or "skipped"
         if frames.error and frames.error.stage == "ocr":
@@ -308,14 +310,32 @@ def _read_result(args, post, speech, frames, timings):
         tr_quality = "none"
     else:
         tr_quality = "unavailable"
-    reliable_tr = bool(transcript and tr_quality in {"high", "medium"})
+    tr_model = (speech.asr_metrics or {}).get("model") if speech and speech.asr_metrics else None
+    is_tiny = bool(speech and speech.ok and speech.source == "local_asr" and tr_model == "tiny")
+    reliable_tr = bool(
+        transcript and (
+            speech.source == "subtitles"
+            or (tr_quality == "high")
+            or (tr_quality == "medium" and not is_tiny)
+        )
+    )
     visual_avail = bool(visual or (nonvideo and image))
     low_conf_asr = bool(transcript and speech.source == "local_asr" and tr_quality == "low")
+    quality_summary = {
+        "ocr_status": stages["ocr"],
+        "ocr_quality": frames.ocr_quality if frames else None,
+        "transcript_status": (
+            stages["asr"] if args.asr and stages["asr"] != "skipped" else stages["subtitles"]
+        ) if speech else "skipped",
+        "transcript_confidence": tr_quality,
+        "reliable_transcript_available": reliable_tr,
+        "visual_content_available": visual_avail,
+    }
     return ReadResult(ok=ok, resolve=post, transcript=speech, keyframes=frames, content_read=content,
                       partial_success=ok and (any(not item.ok for item in items) or stages["ocr"] == "unavailable" or low_conf_asr),
-                      content_status=kind, transcript_quality=tr_quality,
+                      content_status=kind, transcript_quality=tr_quality, transcript_confidence=tr_quality,
                       reliable_transcript_available=reliable_tr, visual_content_available=visual_avail,
-                      stages=stages, timings_ms=timings)
+                      quality_summary=quality_summary, stages=stages, timings_ms=timings)
 
 
 def _audio(args, source):

@@ -2,6 +2,18 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.10] - 2026-12-28
+
+### Fixed
+- **OCR `auto` mode top-title coverage (`ocr.py`)**: Always scan the full frame in `auto` mode (merging any subtitle-only lines missing from full frame) so upper-half titles are never dropped when bottom captions exist, and expose `ocr_metrics.scan_coverage` (`full_frame` / `subtitle_only` / `mixed`).
+- **Accurate OCR word-retention ratios (`ocr.py`)**: Split `retained_word_ratio` into `confidence_pass_word_ratio` (words passing confidence/size thresholds) and `accepted_word_ratio` (words inside lines accepted by `_meaningful()`), preventing rejected high-confidence gibberish like `eS io` from reporting 100% retention.
+- **Conservative `reliable_transcript_available` for `tiny` ASR (`cli.py`, `schemas.py`)**: Added `transcript_confidence` alongside `transcript_quality`, and prevented `tiny` model `medium` confidence from setting `reliable_transcript_available=True` (without failing `ok` / `content_read`).
+- **Preserve VAD diagnostics on `no_speech_vad` (`transcript.py`)**: Populated `asr_metrics` (`audio_duration_sec`, `speech_seconds`, `speech_ratio`, `asr_skipped_reason="no_speech_vad"`) before returning early when speech is under 0.5s.
+- **Preserve subtitle timeout queue/wait timings (`transcript.py`)**: Passed a dedicated dict to `run_with_timeout` and merged `subtitles_queue_ms` and `subtitles_worker_wait_ms` into the returned `target.timings_ms` so platform replacements no longer discard them.
+
+### Added
+- **Separated `quality_summary` & rate-limit ASR skip reason (`cli.py`, `schemas.py`)**: Added `ReadResult.quality_summary` separating execution status (`ocr_status`) from quality (`ocr_quality`), and marked `stages.asr="skipped_due_to_rate_limit"` when subtitles hit `rate_limited` with `--asr` enabled.
+
 ## [0.2.9] - 2026-12-28
 
 ### Fixed

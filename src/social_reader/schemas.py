@@ -220,8 +220,10 @@ class ReadResult(BaseModel):
     partial_success: bool = False
     content_status: Literal["transcript", "visual", "mixed", "metadata_only", "unavailable"] = "unavailable"
     transcript_quality: Literal["high", "medium", "low", "none", "unavailable"] | None = None
+    transcript_confidence: Literal["high", "medium", "low", "none", "unavailable"] | None = None
     reliable_transcript_available: bool = False
     visual_content_available: bool = False
+    quality_summary: dict[str, Any] | None = None
     stages: dict[str, str] = Field(default_factory=dict)
     ok: bool
     resolve: ResolveResult

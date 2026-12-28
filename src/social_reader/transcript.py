@@ -334,7 +334,17 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                     else:
                         speech_sec = _speech_seconds(samples)
                     if speech_sec < 0.5:
+                        dur = result.media_duration_sec or result.duration_sec
                         result.asr_status = "no_speech_vad"
+                        result.asr_metrics = {
+                            "model": settings.asr_model,
+                            "audio_duration_sec": round(dur, 2) if dur else None,
+                            "speech_seconds": round(speech_sec, 2),
+                            "speech_ratio": round(speech_sec / dur, 3) if dur and dur > 0 else None,
+                            "asr_skipped_reason": "no_speech_vad",
+                            "model_confidence": "none",
+                            "quality": "none",
+                        }
                         result.error = ErrorInfo(
                             code="no_transcript",
                             message="No speech was detected in the audio track (skipped local ASR after VAD).",
@@ -469,9 +479,15 @@ def get_transcript(
         started = perf_counter()
         progress("subtitles start")
 
+        sub_timings: dict[str, int] = {}
+
         def record_timings(target):
             resolve_ms = result.timings_ms["resolve_ms"]
             target.timings_ms["resolve_ms"] = resolve_ms
+            if "queue_wait_ms" in sub_timings:
+                target.timings_ms["subtitles_queue_ms"] = sub_timings["queue_wait_ms"]
+            if "worker_run_ms" in sub_timings:
+                target.timings_ms["subtitles_worker_wait_ms"] = sub_timings["worker_run_ms"]
             elapsed_ms = round((perf_counter() - started) * 1000)
             target.timings_ms["subtitles_ms"] = max(0, elapsed_ms - (resolve_ms - routing_ms))
             code = target.error.code if target.error else "no_transcript"
@@ -530,7 +546,7 @@ def get_transcript(
             return result
 
         try:
-            target = run_with_timeout(lookup_subtitles, settings.subtitles_timeout_sec, "subtitles", timings=result.timings_ms)
+            target = run_with_timeout(lookup_subtitles, settings.subtitles_timeout_sec, "subtitles", timings=sub_timings)
         except UrlGuardError as exc:
             result.ok = False
             result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage or "subtitles")
