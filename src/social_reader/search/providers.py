@@ -47,6 +47,16 @@ def _clean_html(raw: str | None) -> str | None:
     return cleaned or None
 
 
+def _parse_json_object(body: bytes, label: str) -> dict:
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        raise UrlGuardError("upstream_error", f"{label} returned invalid JSON.") from exc
+    if not isinstance(data, dict):
+        raise UrlGuardError("upstream_error", f"{label} returned unexpected JSON payload.")
+    return data
+
+
 def _read_bounded(
     method: str,
     url: str,
@@ -61,26 +71,11 @@ def _read_bounded(
     json_body: dict | None = None,
 ) -> tuple[int, bytes]:
     cap = remaining(min(timeout_cap, settings.timeout_sec) if timeout_cap else settings.timeout_sec)
-    if json_body is not None:
-        # POST JSON for paid search APIs (Tavily / Serper) with URL validation + DNS pinning.
-        from ..url_guard import validate_url
-        validate_url(url, resolve_dns=client is None, domains=domains, allow_fake_ip=settings.allow_fake_ip)
-        try:
-            if client is not None:
-                resp = client.post(url, json=json_body, headers=headers, timeout=cap, follow_redirects=False)
-                return resp.status_code, resp.content[:SEARCH_BODY_LIMIT]
-            with httpx.Client(trust_env=False) as c:
-                resp = c.post(url, json=json_body, headers=headers, timeout=cap, follow_redirects=False)
-                return resp.status_code, resp.content[:SEARCH_BODY_LIMIT]
-        except (httpx.HTTPError, OSError) as exc:
-            err = classify_network_error(exc, label="search API", trust_env_proxy=settings.trust_env_proxy,
-                                         use_system_certs=settings.use_system_certs)
-            raise UrlGuardError(err.code, err.message, err.hint) from None
-
+    payload_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8") if json_body is not None else None
     try:
         with guarded_stream(
             method, url, timeout=cap, domains=domains, client=client, resolver=resolver,
-            headers=headers, allow_fake_ip=settings.allow_fake_ip,
+            headers=headers, content=payload_bytes, allow_fake_ip=settings.allow_fake_ip,
             trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
             proxy_url=proxy_url,
         ) as response:
@@ -122,12 +117,10 @@ def search_searxng(
         client=client, resolver=resolver,
     )
     _check_status(status, "SearXNG")
-    try:
-        payload = json.loads(body.decode("utf-8", errors="replace"))
-    except ValueError as exc:
-        raise UrlGuardError("upstream_error", "SearXNG returned invalid JSON.") from exc
+    payload = _parse_json_object(body, "SearXNG")
+    raw_results = payload.get("results")
     hits: list[RawHit] = []
-    for item in (payload.get("results") or [])[: max(limit * 3, 20)]:
+    for item in (raw_results if isinstance(raw_results, list) else [])[: max(limit * 3, 20)]:
         if isinstance(item, dict) and isinstance(item.get("url"), str):
             hits.append(RawHit(
                 url=item["url"],
@@ -154,10 +147,16 @@ def search_api(
             client=client, resolver=resolver,
         )
         _check_status(status, "Tavily")
-        data = json.loads(body.decode("utf-8", errors="replace"))
+        data = _parse_json_object(body, "Tavily")
+        items = data.get("results")
         return [
-            RawHit(url=r["url"], title=r.get("title"), snippet=r.get("content"), source="api:tavily")
-            for r in (data.get("results") or []) if isinstance(r, dict) and isinstance(r.get("url"), str)
+            RawHit(
+                url=r["url"],
+                title=r.get("title") if isinstance(r.get("title"), str) else None,
+                snippet=r.get("content") if isinstance(r.get("content"), str) else None,
+                source="api:tavily",
+            )
+            for r in (items if isinstance(items, list) else []) if isinstance(r, dict) and isinstance(r.get("url"), str)
         ]
     if kind == "serper":
         status, body = _read_bounded(
@@ -167,10 +166,16 @@ def search_api(
             client=client, resolver=resolver,
         )
         _check_status(status, "Serper")
-        data = json.loads(body.decode("utf-8", errors="replace"))
+        data = _parse_json_object(body, "Serper")
+        items = data.get("organic")
         return [
-            RawHit(url=r["link"], title=r.get("title"), snippet=r.get("snippet"), source="api:serper")
-            for r in (data.get("organic") or []) if isinstance(r, dict) and isinstance(r.get("link"), str)
+            RawHit(
+                url=r["link"],
+                title=r.get("title") if isinstance(r.get("title"), str) else None,
+                snippet=r.get("snippet") if isinstance(r.get("snippet"), str) else None,
+                source="api:serper",
+            )
+            for r in (items if isinstance(items, list) else []) if isinstance(r, dict) and isinstance(r.get("link"), str)
         ]
     if kind == "brave":
         url = f"https://api.search.brave.com/res/v1/web/search?{urlencode({'q': query, 'count': count})}"
@@ -180,11 +185,17 @@ def search_api(
             client=client, resolver=resolver,
         )
         _check_status(status, "Brave Search")
-        data = json.loads(body.decode("utf-8", errors="replace"))
-        web = (data.get("web") or {}).get("results") or []
+        data = _parse_json_object(body, "Brave Search")
+        web_obj = data.get("web")
+        web = web_obj.get("results") if isinstance(web_obj, dict) else []
         return [
-            RawHit(url=r["url"], title=r.get("title"), snippet=r.get("description"), source="api:brave")
-            for r in web if isinstance(r, dict) and isinstance(r.get("url"), str)
+            RawHit(
+                url=r["url"],
+                title=r.get("title") if isinstance(r.get("title"), str) else None,
+                snippet=r.get("description") if isinstance(r.get("description"), str) else None,
+                source="api:brave",
+            )
+            for r in (web if isinstance(web, list) else []) if isinstance(r, dict) and isinstance(r.get("url"), str)
         ]
     if kind == "bing":
         url = f"https://api.bing.microsoft.com/v7.0/search?{urlencode({'q': query, 'count': count})}"
@@ -194,11 +205,17 @@ def search_api(
             client=client, resolver=resolver,
         )
         _check_status(status, "Bing Web Search API")
-        data = json.loads(body.decode("utf-8", errors="replace"))
-        web = (data.get("webPages") or {}).get("value") or []
+        data = _parse_json_object(body, "Bing Web Search API")
+        pages = data.get("webPages")
+        web = pages.get("value") if isinstance(pages, dict) else []
         return [
-            RawHit(url=r["url"], title=r.get("name"), snippet=r.get("snippet"), source="api:bing")
-            for r in web if isinstance(r, dict) and isinstance(r.get("url"), str)
+            RawHit(
+                url=r["url"],
+                title=r.get("name") if isinstance(r.get("name"), str) else None,
+                snippet=r.get("snippet") if isinstance(r.get("snippet"), str) else None,
+                source="api:bing",
+            )
+            for r in (web if isinstance(web, list) else []) if isinstance(r, dict) and isinstance(r.get("url"), str)
         ]
     raise UrlGuardError("invalid_input", f"Unsupported SOCIAL_READER_SEARCH_API_PROVIDER: {kind}")
 
@@ -251,8 +268,8 @@ def search_bing_public(
     )
     _check_status(status, "Bing RSS")
     text_body = body.decode("utf-8", errors="replace").strip()
-    if not text_body.startswith("<"):
-        raise UrlGuardError("upstream_error", "Bing RSS returned non-XML content.")
+    if not text_body.startswith("<") or "<!doctype" in text_body.lower() or "<!entity" in text_body.lower():
+        raise UrlGuardError("upstream_error", "Bing RSS returned non-XML or disallowed XML content.")
     try:
         root = ET.fromstring(text_body)
     except ET.ParseError as exc:
@@ -308,22 +325,22 @@ def search_sidecar(
     if isinstance(items, dict):
         items = items.get("items") or items.get("list") or items.get("results") or []
     hits: list[RawHit] = []
-    for entry in items[: max(limit * 2, 20)]:
+    for entry in (items if isinstance(items, list) else [])[: max(limit * 2, 20)]:
         if not isinstance(entry, dict):
             continue
         raw_url = entry.get("url") or entry.get("canonical_url") or entry.get("share_url")
         if not raw_url and platform == "douyin" and (aid := entry.get("aweme_id") or entry.get("video_id") or entry.get("id")):
-            raw_url = f"https://www.douyin.com/video/{aid}"
+            raw_url = f"https://www.douyin.com/video/{str(aid).strip()}"
         if not raw_url and platform == "x" and (tid := entry.get("tweet_id") or entry.get("id")):
-            handle = entry.get("handle") or entry.get("screen_name") or "i"
-            raw_url = f"https://x.com/{handle}/status/{tid}"
-        if isinstance(raw_url, str) and raw_url:
-            hits.append(RawHit(
-                url=raw_url,
-                title=entry.get("title") or entry.get("desc"),
-                snippet=entry.get("snippet") or entry.get("text") or entry.get("desc"),
-                source="sidecar",
-            ))
+            raw_handle = entry.get("handle") or entry.get("screen_name") or "i"
+            handle = str(raw_handle).strip().lstrip("@")
+            if not re.fullmatch(r"[A-Za-z0-9_]{1,30}", handle):
+                handle = "i"
+            raw_url = f"https://x.com/{handle}/status/{str(tid).strip()}"
+        if isinstance(raw_url, str) and raw_url.strip():
+            title = next((v for v in (entry.get("title"), entry.get("desc")) if isinstance(v, str) and v.strip()), None)
+            snippet = next((v for v in (entry.get("snippet"), entry.get("text"), entry.get("desc")) if isinstance(v, str) and v.strip()), None)
+            hits.append(RawHit(url=raw_url.strip(), title=title, snippet=snippet, source="sidecar"))
     return hits
 
 
@@ -341,10 +358,10 @@ def fetch_douyin_sug(
         )
         if status != 200:
             return [], f"Douyin sug expansion returned HTTP {status}; continued without query expansion."
-        payload = json.loads(body.decode("utf-8", errors="replace"))
+        payload = _parse_json_object(body, "Douyin sug")
         sug_list = payload.get("sug_list") or payload.get("data") or []
         words: list[str] = []
-        for entry in sug_list:
+        for entry in (sug_list if isinstance(sug_list, list) else []):
             if isinstance(entry, dict):
                 w = entry.get("content") or entry.get("word")
             elif isinstance(entry, str):
@@ -353,7 +370,9 @@ def fetch_douyin_sug(
                 w = None
             if isinstance(w, str) and (clean := w.strip()) and clean not in words:
                 words.append(clean)
+        if not words:
+            return [], "Douyin query suggest returned empty suggestions; continuing with the original query."
         return words[:5], None
-    except (UrlGuardError, ValueError, OSError) as exc:
-        msg = exc.message if isinstance(exc, UrlGuardError) else str(exc)
+    except (UrlGuardError, ValueError, OSError, TimeoutError) as exc:
+        msg = exc.message if isinstance(exc, UrlGuardError) else type(exc).__name__
         return [], f"Douyin sug expansion skipped ({msg})."

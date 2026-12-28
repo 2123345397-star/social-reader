@@ -32,6 +32,39 @@ from .providers import (
 DOUYIN_SEARCH_DOMAINS = ("douyin.com", "v.douyin.com", "iesdouyin.com")
 X_SEARCH_DOMAINS = ("x.com", "twitter.com")
 _AT_HANDLE_RE = re.compile(r"^@([A-Za-z0-9_]{1,30})\b")
+_LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_QUERY_STOPWORDS = frozenset({"the", "and", "for", "with", "from", "site", "status", "http", "https", "www", "com"})
+
+
+def _extract_query_tokens(query: str) -> list[str]:
+    """Extract lightweight casefolded matching tokens (handles, Latin words, CJK >=2-char bigrams)."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    cleaned = query.strip()
+    for tok in _LATIN_TOKEN_RE.findall(cleaned):
+        low = tok.casefold()
+        if low not in _QUERY_STOPWORDS and low not in seen:
+            seen.add(low)
+            tokens.append(low)
+    for run in _CJK_RUN_RE.findall(cleaned):
+        if run not in seen:
+            seen.add(run)
+            tokens.append(run)
+        if len(run) > 2:
+            for i in range(len(run) - 1):
+                bg = run[i : i + 2]
+                if bg not in seen:
+                    seen.add(bg)
+                    tokens.append(bg)
+    return tokens
+
+
+def _is_relevant_hit(hit: SearchHit, tokens: list[str]) -> bool:
+    if not tokens:
+        return True
+    haystack = " ".join(part for part in (hit.title, hit.snippet, hit.canonical_url) if part).casefold()
+    return any(tok in haystack for tok in tokens)
 
 
 def normalize_hit(raw: RawHit, platform: SearchPlatform) -> SearchHit | None:
@@ -175,15 +208,22 @@ def search_social(
 
     chain = _provider_chain(provider, platform, settings)
     queries = _build_queries(platform, result.query)
+    query_tokens = _extract_query_tokens(result.query)
     hits: list[SearchHit] = []
     seen_keys: set[str] = set()
     last_error: ErrorInfo | None = None
+    bing_dropped_irrelevant = 0
 
-    def collect(raw_hits: list[RawHit]) -> int:
+    def collect(raw_hits: list[RawHit], *, check_relevance: bool = False, tokens: list[str] | None = None) -> int:
+        nonlocal bing_dropped_irrelevant
         added = 0
+        active_tokens = query_tokens if tokens is None else tokens
         for raw in raw_hits:
             norm = normalize_hit(raw, platform)
             if norm is None:
+                continue
+            if check_relevance and not _is_relevant_hit(norm, active_tokens):
+                bing_dropped_irrelevant += 1
                 continue
             dedup_key = norm.video_id or norm.canonical_url
             if dedup_key in seen_keys:
@@ -196,14 +236,29 @@ def search_social(
         return added
 
     for prov in chain:
-        remaining()
+        try:
+            remaining()
+        except TimeoutError:
+            if hits:
+                result.warnings.append("Search time budget expired; returning partial hits collected so far.")
+                break
+            result.timings_ms["search_ms"] = round((perf_counter() - search_started) * 1000)
+            result.error = ErrorInfo(code="timeout", stage="search", message="Search stage exceeded its time budget.")
+            return result
         prov_queries = [result.query] if prov == "sidecar" else queries
         prov_failed = False
+        prov_added = 0
         for idx, q_str in enumerate(prov_queries):
             if len(hits) >= limit:
                 break
             try:
                 raw_hits = call_provider(prov, q_str)
+            except TimeoutError:
+                last_error = ErrorInfo(code="timeout", stage="search", message=f"Provider '{prov}' timed out.")
+                if provider == "auto":
+                    result.warnings.append(f"Provider '{prov}' timed out.")
+                prov_failed = True
+                break
             except UrlGuardError as exc:
                 last_error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage="search")
                 if prov == "sidecar" and provider == "auto":
@@ -213,11 +268,13 @@ def search_social(
                 prov_failed = True
                 break
             if raw_hits:
-                collect(raw_hits)
-                result.provider_used = result.provider_used or prov
+                added = collect(raw_hits, check_relevance=(prov == "bing"))
+                prov_added += added
+                if added > 0:
+                    result.provider_used = result.provider_used or prov
             if len(hits) >= limit or (idx == 0 and len(hits) >= max(3, limit // 2)):
                 break
-        if not prov_failed and result.provider_used:
+        if not prov_failed and prov_added > 0:
             # If --expand-sug returned suggestions and hits are sparse, run up to 2 expanded queries on the working provider.
             if expand_sug and result.expanded_queries and len(hits) < limit and prov != "sidecar":
                 extras = [sq for sq in result.expanded_queries if sq.casefold() != result.query.casefold()][:2]
@@ -226,10 +283,23 @@ def search_social(
                         break
                     try:
                         extra_q = _build_queries(platform, sq)[0]
-                        collect(call_provider(prov, extra_q))
-                    except UrlGuardError:
+                        extra_tokens = _extract_query_tokens(f"{result.query} {sq}")
+                        collect(call_provider(prov, extra_q), check_relevance=(prov == "bing"), tokens=extra_tokens)
+                    except (UrlGuardError, TimeoutError):
                         break
             break
+
+    if bing_dropped_irrelevant > 0:
+        if not hits:
+            result.warnings.append(
+                f"Bing RSS returned {bing_dropped_irrelevant} irrelevant result(s) (low_relevance) that did not match "
+                f"the query and were filtered out. Configure SOCIAL_READER_SEARXNG_URL or SOCIAL_READER_SEARCH_API_KEY "
+                f"for reliable cloud search."
+            )
+        else:
+            result.warnings.append(
+                f"Filtered {bing_dropped_irrelevant} low_relevance Bing RSS result(s) that did not match the query."
+            )
 
     result.timings_ms["search_ms"] = round((perf_counter() - search_started) * 1000)
 
@@ -255,7 +325,8 @@ def search_social(
 
         workers = max(1, min(3, len(result.hits)))
         timed_out_count = 0
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
             futures = [(hit, pool.submit(copy_context().run, resolve_one, hit)) for hit in result.hits]
             for hit, fut in futures:
                 try:
@@ -265,6 +336,8 @@ def search_social(
                     timed_out_count += 1
                 except Exception:
                     continue
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         if timed_out_count:
             result.warnings.append(
                 f"Resolved {len(result.hits) - timed_out_count} of {len(result.hits)} search hits before the time budget expired."

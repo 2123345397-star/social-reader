@@ -304,6 +304,7 @@ def guarded_stream(
     trust_env_proxy: bool = False,
     use_system_certs: bool = False,
     proxy_url: str | None = None,
+    content: bytes | None = None,
 ) -> Iterator[httpx.Response]:
     timeout = remaining(timeout)
     validate_url(url, resolve_dns=False, domains=domains, allow_https_cdn_ports=allow_https_cdn_ports)
@@ -325,7 +326,7 @@ def guarded_stream(
             except ImportError:
                 raise UrlGuardError("upstream_error", "SOCKS proxy transport is unavailable.",
                                     "Configure an HTTP(S) egress proxy or provide SOCKS support in the environment.") from None
-            with proxied, proxied.stream(method, url, headers=headers, auth=None, follow_redirects=False,
+            with proxied, proxied.stream(method, url, headers=headers, content=content, auth=None, follow_redirects=False,
                                          timeout=timeout) as response:
                 yield response
             return
@@ -333,7 +334,7 @@ def guarded_stream(
     if client is not None and not pin_client:
         # A caller-supplied client owns its transport, including test transports.
         with client.stream(
-            method, url, headers=headers, follow_redirects=False, timeout=timeout
+            method, url, headers=headers, content=content, follow_redirects=False, timeout=timeout
         ) as response:
             yield response
         return
@@ -344,7 +345,7 @@ def guarded_stream(
     default_port = 443 if parts.scheme == "https" else 80
     host_header = f"{host}:{port}" if port and port != default_port else host
     request_headers = {**(headers or {}), "Host": host_header}
-    request = httpx.Request(method, pinned_url, headers=request_headers,
+    request = httpx.Request(method, pinned_url, headers=request_headers, content=content,
                             extensions={"sni_hostname": host, "timeout": httpx.Timeout(timeout).as_dict()})
     tls_options = {"verify": system_ssl_context()} if client is None and use_system_certs else {}
     with (nullcontext(client) if client is not None else httpx.Client(trust_env=False, **tls_options)) as direct_client:

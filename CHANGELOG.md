@@ -2,6 +2,16 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.3.1] - 2026-12-28
+
+### Fixed
+- **Bing RSS relevance filtering (`search/pipeline.py`)**: Added lightweight query-token matching (handles, Latin words, CJK >=2-char fragments) on Bing RSS hits (`title + snippet + canonical_url`) to filter irrelevant cloud-IP drift results (e.g. unrelated tweets) and emit explicit `low_relevance` warnings.
+- **Empty `--expand-sug` warning (`search/providers.py`)**: Emitted a clear warning when Douyin suggest returns HTTP 200 with an empty suggestion list instead of silently returning `expanded_queries: []`.
+- **Search security & resilience audit (`url_guard.py`, `search/providers.py`, `search/pipeline.py`)**:
+  - Routed POST Search APIs (Tavily / Serper) through `guarded_stream(..., content=...)` for DNS pinning, `--cloud` proxy/system CA support, and bounded streaming.
+  - Hardened JSON parsing across all search providers (`_parse_json_object`), rejected `<!DOCTYPE`/`<!ENTITY` in Bing RSS XML, and sanitized sidecar handle/field types and soft-fail warning strings.
+  - Fixed fallback chain stopping prematurely when a provider returned only out-of-domain URLs (0 normalized hits), caught `TimeoutError` inside the search loop to preserve partial hits, and switched `--resolve` `ThreadPoolExecutor` cleanup to `shutdown(wait=False, cancel_futures=True)` so timeouts never hang on exit.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

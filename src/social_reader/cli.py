@@ -71,7 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser("search", help="Search public Douyin or X posts via login-free 3-layer discovery.")
     p_search.add_argument("platform", choices=("douyin", "x"), help="Target platform: douyin or x.")
     p_search.add_argument("query", help="Search keywords or @handle.")
-    p_search.add_argument("--limit", type=int, default=10, help="Maximum number of hits (1-20, default 10).")
+    p_search.add_argument("--limit", type=int, default=10, help="Maximum number of hits (1-25, default 10).")
     p_search.add_argument("--resolve", action="store_true", help="Resolve each hit's metadata via social-reader adapters.")
     p_search.add_argument("--provider", choices=("auto", "searxng", "ddg", "bing", "api", "sidecar"), default="auto", help="Search provider (default auto).")
     p_search.add_argument("--expand-sug", action="store_true", help="Enable lightweight unauthenticated Douyin suggest query expansion.")

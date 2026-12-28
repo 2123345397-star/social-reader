@@ -336,3 +336,90 @@ def test_cli_search_and_config_validation(monkeypatch, capsys):
         Settings(search_api_provider="unknown_api")
     with pytest.raises(ValueError, match="SOCIAL_READER_DOUYIN_SEARCH_PATH"):
         Settings(douyin_search_path="api/no-leading-slash")
+
+
+def test_search_bing_rss_filters_irrelevant_drift_with_low_relevance_warning():
+    drift_link = _u(X_HOST, "/ClemsonFB/status/555")
+    good_link = _u(X_HOST, "/SpaceX/status/556")
+    drift_only_rss = (
+        '<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>'
+        f"<item><title>Clemson Football</title><link>{drift_link}</link><description>Touchdown highlight</description></item>"
+        "</channel></rss>"
+    )
+    res_drift = search_social(
+        "x",
+        "Starship",
+        provider="bing",
+        limit=5,
+        settings=Settings(),
+        http_client=_mock_client(lambda req: httpx.Response(200, text=drift_only_rss)),
+        resolver=PUBLIC_DNS,
+    )
+    assert res_drift.hits == []
+    assert any("low_relevance" in w for w in res_drift.warnings)
+
+    mixed_rss = (
+        '<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>'
+        f"<item><title>Clemson Football</title><link>{drift_link}</link><description>Touchdown</description></item>"
+        f"<item><title>SpaceX Starship Flight</title><link>{good_link}</link><description>Orbital test</description></item>"
+        "</channel></rss>"
+    )
+    res_mixed = search_social(
+        "x",
+        "Starship",
+        provider="bing",
+        limit=5,
+        settings=Settings(),
+        http_client=_mock_client(lambda req: httpx.Response(200, text=mixed_rss)),
+        resolver=PUBLIC_DNS,
+    )
+    assert res_mixed.ok is True and [h.video_id for h in res_mixed.hits] == ["556"]
+    assert any("low_relevance" in w for w in res_mixed.warnings)
+
+
+def test_fetch_douyin_sug_empty_200_emits_warning():
+    from social_reader.search.providers import fetch_douyin_sug
+
+    client = _mock_client(lambda req: httpx.Response(200, json={"sug_list": []}))
+    words, warn = fetch_douyin_sug("测试词", Settings(), client=client, resolver=PUBLIC_DNS)
+    assert words == []
+    assert warn is not None and "empty suggestions" in warn.lower()
+
+
+def test_search_audit_hardening_non_json_doctype_and_zero_hit_fallback():
+    bad_api = search_social(
+        "x",
+        "agents",
+        provider="api",
+        settings=Settings(search_api_key="k", search_api_provider="tavily"),
+        http_client=_mock_client(lambda req: httpx.Response(200, text="<html>challenge</html>")),
+        resolver=PUBLIC_DNS,
+    )
+    assert not bad_api.ok and bad_api.error is not None and bad_api.error.code == "upstream_error"
+
+    evil_xml = '<!DOCTYPE rss [<!ENTITY x "a">]><rss><channel></channel></rss>'
+    bad_xml = search_social(
+        "x",
+        "agents",
+        provider="bing",
+        settings=Settings(),
+        http_client=_mock_client(lambda req: httpx.Response(200, text=evil_xml)),
+        resolver=PUBLIC_DNS,
+    )
+    assert not bad_xml.ok and bad_xml.error is not None and bad_xml.error.code == "upstream_error"
+
+    non_x_html = f'<html><body><a class="result__a" href="{_u(EX_HOST, "/blog")}">Other</a></body></html>'
+    good_rss = (
+        '<?xml version="1.0"?><rss version="2.0"><channel>'
+        f'<item><title>Agents update</title><link>{_u(X_HOST, "/i/status/888")}</link><description>agents</description></item>'
+        "</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "duckduckgo" in req.url.host:
+            return httpx.Response(200, text=non_x_html)
+        return httpx.Response(200, text=good_rss)
+
+    res_fb = search_social("x", "agents", provider="auto", settings=Settings(), http_client=_mock_client(handler), resolver=PUBLIC_DNS)
+    assert res_fb.ok is True and res_fb.provider_used == "bing" and [h.video_id for h in res_fb.hits] == ["888"]
+
