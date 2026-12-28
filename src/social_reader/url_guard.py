@@ -2,15 +2,19 @@ import os
 import re
 import socket
 import ssl
+import subprocess
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from ipaddress import IPv6Address, ip_address, ip_network
 from pathlib import Path
+from time import sleep
 from urllib.parse import urljoin, urlsplit
 from urllib.request import getproxies_environment, proxy_bypass_environment
 
 import httpx
+from requests.exceptions import Timeout as RequestsTimeout
 
+from ._deadline import HINT, downloaded, remaining, stage_name
 from .schemas import ErrorCode, ErrorInfo, Platform
 
 DOMAINS: dict[Platform, tuple[str, ...]] = {
@@ -31,7 +35,8 @@ FAKE_IP_NETWORK = ip_network("198.18.0.0/15")
 
 
 class UrlGuardError(Exception):
-    def __init__(self, code: ErrorCode, message: str, hint: str | None = None) -> None:
+    def __init__(self, code: ErrorCode, message: str, hint: str | None = None, *, stage=None) -> None:
+        self.stage = stage or stage_name.get()
         super().__init__(message)
         self.code = code
         self.message = message
@@ -60,7 +65,7 @@ def _safe_reason(exc: BaseException) -> str:
     reason = re.sub(r"(https?://[^\s?#]+)[?#]\S*", r"\1", reason, flags=re.I)
     # Headers, name/value pairs and Netscape rows can contain arbitrary credentials.
     safe_check = re.sub(r"\b(?:host|port|errno|code|status|timeout)=", "", reason, flags=re.I)
-    if re.search(r"cookie|authorization|header value|=|\t|\\t", safe_check, re.I):
+    if re.search(r"cookie|authorization|bearer |header value|=|\t|\\t", safe_check, re.I):
         return type(exc).__name__ + " (sensitive details omitted)"
     return " ".join(reason.split())[:180]
 
@@ -71,9 +76,41 @@ DNS_REASON = re.compile(r"temporary failure in name resolution|name or service n
                         r"nodename nor servname|errno (?:-3|-2|11001)\b", re.I)
 
 
+def is_timeout(causes):
+    return any(isinstance(e, (TimeoutError, httpx.TimeoutException, RequestsTimeout, subprocess.TimeoutExpired))
+               or re.search(r"\b(?:timed? out|timeout|readtimeout|connecttimeout)\b", str(e), re.I)
+               for e in causes) and not any(isinstance(e, ssl.SSLCertVerificationError)
+                                            or "certificate_verify_failed" in str(e).lower() for e in causes)
+
+
+def retry_transient(request):
+    for delay in (0.4, 1.0, None):
+        remaining()
+        try:
+            return request()
+        except (OSError, httpx.TransportError, RequestsTimeout) as exc:
+            causes = list(exception_chain(exc))
+            if delay is None or any(isinstance(e, (ssl.SSLCertVerificationError, UrlGuardError))
+                                    or getattr(e, "code", None) in {401, 403, 404, 410, 412, 429}
+                                    or re.search(r"certificate_verify_failed|\b(?:401|403|404|410|412|429)\b",
+                                                 str(e), re.I) for e in causes):
+                raise
+            if not is_timeout(causes) and not any(
+                isinstance(e, (ConnectionResetError, httpx.RemoteProtocolError)) for e in causes
+            ):
+                raise
+            if remaining() <= delay:
+                raise
+            sleep(delay)
+
+
 def classify_network_error(exc: BaseException, *, label: str, trust_env_proxy: bool = False,
                            use_system_certs: bool = False) -> ErrorInfo:
     causes = list(exception_chain(exc))
+    if is_timeout(causes):
+        reason = "subprocess deadline" if isinstance(causes[-1], subprocess.TimeoutExpired) else _safe_reason(causes[-1])
+        return ErrorInfo(code="timeout", stage=stage_name.get(), hint=HINT,
+                         message=f"{label} timed out: {reason}")
     hint = ""
     if not trust_env_proxy and getproxies_environment().keys() & {"http", "https", "all"}:
         hint = " If this network requires its trusted egress proxy, set SOCIAL_READER_TRUST_ENV_PROXY=1."
@@ -191,7 +228,7 @@ def _public_addresses(host: str, resolver: Resolver | None, *, allow_fake_ip: bo
     try:
         addresses = list((resolver or _resolve_host)(host))
     except OSError as exc:
-        err = classify_network_error(socket.gaierror(str(exc)), label=host, trust_env_proxy=trust_env_proxy)
+        err = classify_network_error(exc if isinstance(exc, TimeoutError) else socket.gaierror(str(exc)), label=host, trust_env_proxy=trust_env_proxy)
         raise UrlGuardError(err.code, err.message, err.hint) from None
     if not addresses:
         raise UrlGuardError("dns_error", "The upstream hostname has no addresses.", "Check the DNS resolver.")
@@ -268,6 +305,7 @@ def guarded_stream(
     use_system_certs: bool = False,
     proxy_url: str | None = None,
 ) -> Iterator[httpx.Response]:
+    timeout = remaining(timeout)
     validate_url(url, resolve_dns=False, domains=domains, allow_https_cdn_ports=allow_https_cdn_ports)
     parts = urlsplit(url)
     host = (parts.hostname or "").removesuffix(".")
@@ -318,7 +356,7 @@ def resolve_redirects(
     url: str,
     *,
     max_redirects: int = 5,
-    timeout: float = 15.0,
+    timeout: float = 30.0,
     client: httpx.Client | None = None,
     resolver: Resolver | None = None,
     user_agent: str | None = None,
@@ -329,16 +367,19 @@ def resolve_redirects(
     proxy_url: str | None = None,
 ) -> str:
     headers = {"User-Agent": user_agent} if user_agent else None
+
+    def request():
+        with guarded_stream(
+            method, url, timeout=timeout, client=client, resolver=resolver, headers=headers,
+            domains=domains, allow_fake_ip=allow_fake_ip,
+            trust_env_proxy=trust_env_proxy, use_system_certs=use_system_certs, proxy_url=proxy_url,
+        ) as response:
+            return response.status_code, response.headers.get("Location")
+
     for hop in range(max_redirects + 1):
         try:
             for method in ("HEAD", "GET"):
-                with guarded_stream(
-                    method, url, timeout=timeout, client=client, resolver=resolver, headers=headers,
-                    domains=domains, allow_fake_ip=allow_fake_ip,
-                    trust_env_proxy=trust_env_proxy, use_system_certs=use_system_certs, proxy_url=proxy_url,
-                ) as response:
-                    status = response.status_code
-                    location = response.headers.get("Location")
+                status, location = retry_transient(request)
                 if method == "GET" or status not in {405, 403, 501}:
                     break
         except (httpx.HTTPError, OSError) as exc:
@@ -403,6 +444,7 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
                         if stream.tell() + len(chunk) > MEDIA_LIMIT:
                             raise UrlGuardError("upstream_error", "The video exceeds the 256 MB download limit.")
                         stream.write(chunk)
+                        downloaded(stream.tell())
                 return destination
     except (httpx.HTTPError, OSError) as exc:
         err = classify_network_error(exc, label="video download", trust_env_proxy=trust_env_proxy,

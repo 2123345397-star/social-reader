@@ -33,7 +33,9 @@ def _read_env() -> dict[str, str]:
 class Settings:
     douyin_api_base_url: str | None = None
     douyin_api_token: str | None = None
-    timeout_sec: float = 15.0
+    timeout_sec: float = 30.0
+    total_timeout_sec: float = 90.0
+    cloud_mode: bool = False
     max_redirects: int = 5
     user_agent: str = f"social-reader/{__version__}"
     asr_model: str = "small"
@@ -60,6 +62,11 @@ class Settings:
     def __post_init__(self) -> None:
         if not math.isfinite(self.media_cache_ttl_sec) or self.media_cache_ttl_sec < 0:
             object.__setattr__(self, "media_cache_ttl_sec", 0.0)
+        if self.cloud_mode:
+            object.__setattr__(self, "trust_env_proxy", True)
+            object.__setattr__(self, "use_system_certs", True)
+        if not math.isfinite(self.total_timeout_sec) or self.total_timeout_sec <= 0:
+            object.__setattr__(self, "total_timeout_sec", 90.0)
         base_url = (self.douyin_api_base_url or "").strip().rstrip("/") or None
         if base_url:
             try:
@@ -86,7 +93,7 @@ class Settings:
         object.__setattr__(self, "douyin_api_token", token)
         for field in ("douyin_proxy", "x_proxy", "bilibili_proxy", "youtube_proxy"):
             object.__setattr__(self, field, (getattr(self, field) or "").strip() or None)
-        timeout = self.timeout_sec if math.isfinite(self.timeout_sec) else 15.0
+        timeout = self.timeout_sec if math.isfinite(self.timeout_sec) else 30.0
         object.__setattr__(self, "timeout_sec", max(0.1, timeout))
         object.__setattr__(self, "max_redirects", min(10, max(1, self.max_redirects)))
 
@@ -99,9 +106,9 @@ class Settings:
     def from_env(cls) -> "Settings":
         env = _read_env() | os.environ
         try:
-            timeout = float(env.get("SOCIAL_READER_TIMEOUT", "15"))
+            timeout = float(env.get("SOCIAL_READER_TIMEOUT", "30"))
         except ValueError:
-            timeout = 15.0
+            timeout = 30.0
         try:
             max_redirects = int(env.get("SOCIAL_READER_MAX_REDIRECTS", "5"))
         except ValueError:
@@ -110,6 +117,10 @@ class Settings:
             ttl = float(env.get("SOCIAL_READER_MEDIA_CACHE_TTL", "300"))
         except ValueError:
             ttl = 0.0
+        try:
+            total_timeout = float(env.get("SOCIAL_READER_TOTAL_TIMEOUT", "90"))
+        except ValueError:
+            total_timeout = 90.0
         cert_setting = env.get("SOCIAL_READER_USE_SYSTEM_CERTS", "").strip().lower()
         return cls(
             douyin_api_base_url=env.get("DOUYIN_API_BASE_URL"),
@@ -131,6 +142,8 @@ class Settings:
             trust_env_proxy=env.get("SOCIAL_READER_TRUST_ENV_PROXY", "").strip().lower() in TRUTHY,
             use_system_certs=cert_setting in TRUTHY if cert_setting else any(env.get(key) for key in CA_ENV),
             timeout_sec=timeout,
+            total_timeout_sec=total_timeout,
+            cloud_mode=env.get("SOCIAL_READER_CLOUD", "").strip().lower() in TRUTHY,
             max_redirects=max_redirects,
             asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "small",
             asr_device=env.get("SOCIAL_READER_ASR_DEVICE") or "auto",

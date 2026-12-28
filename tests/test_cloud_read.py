@@ -1,0 +1,389 @@
+import json
+import os
+import ssl
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import httpx
+import pytest
+import requests
+from yt_dlp.utils import DownloadError
+
+from social_reader import _deadline, _media_cache, cli, keyframes, ocr, transcript, url_guard
+from social_reader.adapters import _ytdlp, bilibili, x, youtube
+from social_reader.config import Settings
+from social_reader.schemas import ErrorInfo, KeyframeItem, KeyframeResult, ResolveResult, TranscriptResult
+
+URL = "https://youtu.be/Rww7zst5XhA"
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_telemetry_before_vad_and_model(monkeypatch, tmp_path, capfd, failure):
+    calls = []
+    keys = ["HF_HUB_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ORT_DISABLE_TELEMETRY", "HF_HUB_DISABLE_PROGRESS_BARS"]
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+
+    def disable():
+        assert all(os.environ.get(key) == "1" for key in keys)
+        calls.append("disable")
+        os.write(1, b"native diagnostic\n")
+        if failure:
+            raise RuntimeError("optional API")
+
+    class Model:
+        def __init__(self, *args, **kwargs):
+            calls.append("load")
+
+        def transcribe(self, *args, **kwargs):
+            return [NS(start=0, text="hello")], NS(language="en")
+
+    def detect(*args):
+        calls.append("vad")
+        return [{"start": 0, "end": 10000}]
+
+    class Samples(list):
+        min = max = lambda self: .1
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", NS(disable_telemetry_events=disable))
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=Model))
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", NS(VadOptions=NS, get_speech_timestamps=detect))
+    monkeypatch.setattr(transcript, "_decode_audio", lambda *_: Samples([1]))
+    source = tmp_path / "speech"
+    source.touch()
+    transcript.clear_asr_model_cache()
+    assert cli.main(["transcript", str(source), "--asr"]) == 0
+    transcript.clear_asr_model_cache()
+    out, err = capfd.readouterr()
+    assert json.loads(out)["full_text"] == "hello" and "native diagnostic" in err
+    assert calls == ["disable", "vad", "load"]
+
+
+@pytest.mark.parametrize("exc", [TimeoutError(), httpx.ReadTimeout(""), requests.exceptions.Timeout(),
+                                 subprocess.TimeoutExpired(["secret"], 12), DownloadError("SSL handshake timed out")])
+def test_timeout_classification(exc):
+    for error in (url_guard.classify_network_error(exc, label="test"), _ytdlp.access_error(exc, "youtube")):
+        assert error.code == "timeout" and "--total-timeout" in error.hint
+
+
+def test_deadline_caps_requests_and_retries(monkeypatch):
+    now = [1.]
+    monkeypatch.setattr(_deadline, "perf_counter", lambda: now[0])
+    with _deadline.budget(9) as deadline:
+        now[0] += 3
+        opts = _ytdlp.options(Settings(), "youtube")
+        assert opts["socket_timeout"] == deadline.remaining(20) == 6
+        assert all(opts[k] == 1 for k in ("retries", "extractor_retries", "fragment_retries", "file_access_retries"))
+        now[0] += 6
+        with pytest.raises(url_guard.UrlGuardError) as exc:
+            deadline.remaining(1)
+        assert exc.value.code == "timeout"
+
+
+def test_youtube_session_and_no_fallback_after_expiry(monkeypatch):
+    now = [1.]
+    monkeypatch.setattr(_deadline, "perf_counter", lambda: now[0])
+    request = Mock()
+    monkeypatch.setattr(youtube.Session, "request", request)
+
+    class API:
+        def __init__(self, http_client):
+            self.client = http_client
+
+        def list(self, video_id):
+            self.client.get(URL)
+            now[0] += 21
+            return [NS(language_code="en", fetch=lambda: pytest.fail("expired track"))]
+
+    monkeypatch.setattr(youtube, "YouTubeTranscriptApi", API)
+    with _deadline.budget(21):
+        result = youtube.fetch_youtube_subtitles("Rww7zst5XhA", ytdlp_extract=lambda *_: pytest.fail("expired"))
+    assert request.call_args.kwargs["timeout"] == (10, 20)
+    assert result.error.code == "timeout"
+
+
+def test_console_stuck_transcript_keeps_resolve():
+    script = """
+import sys, time
+from social_reader import cli
+cli.resolve_link = lambda *a, **kw: cli.ResolveResult(platform='youtube', title='kept')
+cli.get_transcript = lambda *a, **kw: time.sleep(60)
+sys.argv = ['social-reader', 'read', 'example', '--keyframes', '--total-timeout', '.3', '--progress']
+sys.exit(cli.main())
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=12, check=True)
+    data = json.loads(proc.stdout)
+    assert data["resolve"]["title"] == "kept" and data["partial_success"] and not data["content_read"]
+    assert data["content_status"] == "metadata_only" and len(proc.stdout.splitlines()) == 1
+    for name in ("transcript", "keyframes"):
+        assert data[name]["error"]["code"] == "timeout" and data[name]["error"]["stage"] == name
+    assert data["timings_ms"]["total_ms"] < 2000 and b"transcript done" in proc.stderr
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("SSL handshake timed out"), httpx.ReadTimeout(""),
+                                 httpx.RemoteProtocolError(""), ConnectionResetError()])
+def test_retry_x(monkeypatch, exc):
+    sleep = Mock()
+    monkeypatch.setattr(url_guard, "sleep", sleep)
+    fetch = Mock(side_effect=[exc, exc, (200, {"tweet": {"text": "hello"}})])
+    assert x.resolve_x("https://x.com/i/status/20", fetch_json=fetch).ok
+    assert fetch.call_count == 3 and [c.args[0] for c in sleep.call_args_list] == [.4, 1]
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 410, 412, 429, None])
+def test_no_access_retry(status):
+    fetch = Mock(return_value=(status, {}))
+    if not status:
+        fetch.side_effect = ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED")
+    assert not x.resolve_x("https://x.com/i/status/20", fetch_json=fetch).ok
+    assert fetch.call_count == 1
+
+
+@pytest.mark.parametrize("code", [-352, -412, "voucher", "timeout"])
+def test_bili_fallback_risk_and_timeout(code, monkeypatch):
+    monkeypatch.setattr(url_guard, "sleep", lambda _: None)
+
+    def respond(request):
+        if code == "timeout":
+            raise httpx.ConnectTimeout("")
+        return httpx.Response(200, json={"code": code, "data": {"v_voucher": code == "voucher"}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = bilibili.resolve_bilibili("https://www.bilibili.com/video/av1", http_client=client,
+                                           resolver=lambda _: ["8.8.8.8"],
+                                           ytdlp_extract=Mock(side_effect=DownloadError("HTTP 412 unavailable")))
+    assert result.error.code == ("timeout" if code == "timeout" else "rate_limited")
+
+
+def test_cloud_doctor(monkeypatch, capsys):
+    monkeypatch.setenv("HTTPS_PROXY", "https://user:secret@proxy.test")
+    monkeypatch.setenv("SOCIAL_READER_X_COOKIES_FILE", "secret")
+    monkeypatch.setenv("DOUYIN_API_TOKEN", "secret")
+    monkeypatch.delenv("SOCIAL_READER_ALLOW_FAKE_IP", raising=False)
+    assert cli.main(["doctor", "--cloud"]) == 0
+    out, err = capsys.readouterr()
+    assert "secret" not in out + err
+    report = json.loads(out)
+    assert set(report["asr"]) == {"numpy", "faster_whisper", "onnxruntime", "socksio"}
+    assert "languages" in report["tesseract"] and "path" in report["ffprobe"]
+    network = report["network"]
+    assert all(network[k] for k in ("cloud_mode", "trust_env_proxy", "use_system_certs", "env_proxy_present"))
+    assert not network["allow_fake_ip"]
+    monkeypatch.setenv("SOCIAL_READER_CLOUD", "1")
+    assert Settings.from_env().trust_env_proxy
+    assert cli.main(["doctor", "--allow-fake-ip"]) == 0
+    assert json.loads(capsys.readouterr().out)["network"]["allow_fake_ip"]
+    for ip in ("127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254"):
+        assert not url_guard.is_public_ip(ip, allow_fake_ip=True)
+
+
+def test_progress_lean_fallback(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="youtube"))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(
+        platform="youtube", ok=False, subtitle_status="no_public_subtitles",
+        error=ErrorInfo(code="asr_unavailable", message="missing")))
+
+    def frames(*args, **kwargs):
+        assert kwargs["ocr"] and kwargs["settings"].cloud_mode and kwargs["settings"].timeout_sec == 50
+        _deadline.downloaded(2100000)
+        return KeyframeResult(contact_sheet_path="sheet", ocr_text="[00:05] hello", ocr_quality="high",
+                              frames=[KeyframeItem(index=1, path="sheet", size_bytes=100, timestamp_sec=5, ocr_text="hello")])
+
+    monkeypatch.setattr(cli, "extract_keyframes", frames)
+    assert cli.main(["read", URL + "?sign=secret&auth_key=secret", "--progress", "--asr", "--timeout", "50",
+                     "--cloud", "--keyframes-on-no-speech", "--ocr", "--lean"]) == 0
+    out, err = capsys.readouterr()
+    assert "secret" not in err and "2100000 bytes" in err and "asr_unavailable" in err
+    data = json.loads(out)
+    assert data["content_read"] and data["partial_success"] and data["content_status"] == "visual"
+    assert data["stages"] == dict(resolve="ok", subtitles="no_public_subtitles", asr="asr_unavailable",
+                                  keyframes="ok", ocr="ok")
+    assert data["transcript"]["error"]["code"] == "asr_unavailable"
+    assert data["keyframes"]["frames"] == [{"index": 1, "timestamp_sec": 5}]
+
+
+@pytest.mark.parametrize("region", ["auto", "full", "subtitle"])
+def test_ocr_noise_and_preprocessing(tmp_path, monkeypatch, region):
+    frame = tmp_path / "original.jpg"
+    frame.write_bytes(b"x" * 200)
+    filters = []
+
+    def run(args, **kwargs):
+        if args[0] == "ffmpeg":
+            filters.append(args[args.index("-vf") + 1])
+            Path(args[-1]).write_bytes(b"processed")
+            return
+        assert kwargs["env"]["OMP_THREAD_LIMIT"] == "1"
+        if args[1] == "--list-langs":
+            return NS(stdout=b"eng", stderr=b"")
+        text = b"I a E\n4A ll\n!! 4\nAB" if "crop" in filters[-1] else b"An English phrase"
+        return NS(stdout=text, stderr=b"", returncode=0)
+
+    monkeypatch.setattr(ocr.subprocess, "run", run)
+    result = KeyframeResult()
+    ocr.read_frames([(1, 0, frame, None)], result, "test-ocr", ["en"], 5, "ffmpeg", region)
+    assert frame.read_bytes() == b"x" * 200
+    if region == "subtitle":
+        assert not result.ocr_text and result.ocr_quality == "none"
+    else:
+        assert "1280" in filters[-1] and "format=gray" in filters[-1]
+        assert result.ocr_quality == "high" and len(filters) == (2 if region == "auto" else 1)
+
+
+@pytest.mark.parametrize("platform,url", [("youtube", URL), ("bilibili", "https://www.bilibili.com/video/av2"),
+                                          ("x", "https://x.com/i/status/20")])
+def test_one_muxed_download(monkeypatch, tmp_path, capsys, platform, url):
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    monkeypatch.setattr(_media_cache, "_root", NS(name=str(tmp_path)))
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform=platform, canonical_url=url))
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=None))
+    monkeypatch.setattr(transcript, "_decode_audio", lambda *_: [])
+    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name)
+    monkeypatch.setattr(keyframes, "_duration", lambda *_: 5)
+    jpeg = b"\xff\xd8\xff\xc2\x00\x0b\x08\x00\x78\x00\xf0\x01\x01\x11\x00\xff\xd9"
+    monkeypatch.setattr(keyframes, "_extract", lambda *a: a[2].write_bytes(jpeg))
+    calls = []
+
+    def download(url, directory, opts, result):
+        calls.append(opts["format"])
+        path = directory / "media"
+        path.write_bytes(b"media")
+        return path, "video"
+
+    monkeypatch.setattr(keyframes, "_download_video", download)
+    assert cli.main(["read", url, "--no-subtitles", "--asr", "--keyframes-on-no-speech",
+                     "--no-contact-sheet", "--count", "1", "--out", str(tmp_path)]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert calls == [keyframes.MUXED_FORMAT] and data["keyframes"]["ok"]
+    assert data["stages"]["asr"] == "no_speech_vad"
+
+
+@pytest.mark.parametrize("code", ["ssrf_blocked", "auth_required", "tls_error", "rate_limited", "not_found"])
+def test_terminal_access_error_stops_compound_read(monkeypatch, capsys, code):
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(
+        ok=False, platform="youtube", error=ErrorInfo(code=code, message="blocked")))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: pytest.fail("second request"))
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: pytest.fail("second request"))
+    assert cli.main(["read", URL, "--keyframes"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["stages"]["resolve"] == code and data["content_status"] == "unavailable"
+
+
+@pytest.mark.parametrize("video_id", ["Rww7zst5XhA", "jNQXAC9IVRw"])
+def test_youtube_metadata_preserved_on_download_denial(monkeypatch, capsys, video_id):
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(
+        platform="youtube", title="Metadata", text_content="description"))
+    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name)
+    download = Mock(side_effect=DownloadError("Video unavailable. Sign in to confirm you're not a bot."))
+    monkeypatch.setattr(keyframes, "_download_video", download)
+    assert cli.main(["read", f"https://youtu.be/{video_id}", "--no-transcript", "--keyframes"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert download.call_count == 1 and data["stages"]["keyframes"] == "auth_required"
+    assert data["partial_success"] and not data["content_read"] and data["content_status"] == "metadata_only"
+
+
+def test_probe_timeout(tmp_path, monkeypatch):
+    path = tmp_path / "source"
+    path.touch()
+    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name)
+    result = keyframes.extract_keyframes(str(path), probe_duration=Mock(side_effect=subprocess.TimeoutExpired("x", 1)))
+    assert result.error.code == "timeout" and result.error.stage == "probe"
+    assert "probe_ms" in result.timings_ms
+
+
+@pytest.mark.parametrize("mode", ["text", "image", "transcript", "mixed"])
+def test_content_modes(monkeypatch, capsys, mode):
+    post = ResolveResult(platform="x", text_content="real post", media_urls=[
+        {"type": "image" if mode == "image" else "video", "url": URL}] if mode != "text" else [])
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: post)
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(platform="x", source="subtitles"))
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: KeyframeResult(
+        frames=[KeyframeItem(index=1, path="sheet", size_bytes=300)]))
+    flags = ["--no-transcript"] if mode in ("text", "image") else ["--keyframes"] if mode == "mixed" else []
+    assert cli.main(["read", URL, *flags]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["content_read"] and not data["partial_success"]
+    assert data["content_status"] == {"image": "visual", "text": "metadata_only"}.get(mode, mode)
+
+
+def test_unavailable_ocr_and_noise():
+    result = KeyframeResult()
+    ocr.read_frames([], result, None, ["zh"], 3, None, "auto")
+    assert result.ocr_quality == "unavailable"
+    assert ocr._lines("I a E\n4A ll\n你好\nA useful phrase\n!!12?") == ["你好", "A useful phrase"]
+
+
+def test_cloud_proxy_validation_and_fake_ip(monkeypatch):
+    monkeypatch.setenv("https_proxy", "ftp://proxy.example")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    with pytest.raises(url_guard.UrlGuardError):
+        _ytdlp.options(Settings(cloud_mode=True), "youtube")
+    assert not url_guard.is_public_ip("198.18.0.1", allow_fake_ip=Settings(cloud_mode=True).allow_fake_ip)
+    assert url_guard.is_public_ip("198.18.0.1", allow_fake_ip=True)
+    assert not url_guard._is_fake_ip("198.20.0.1")
+
+
+def test_real_x_opener_backoff_and_budget(monkeypatch):
+    opener = Mock()
+    opener.open.side_effect = TimeoutError("SSL handshake timed out")
+    monkeypatch.setattr(x, "build_opener", lambda *args: opener)
+    sleep = Mock()
+    monkeypatch.setattr(url_guard, "sleep", sleep)
+    with _deadline.budget(.2), pytest.raises(TimeoutError):
+        x._fetch_json(x.API, 30, "test")
+    assert opener.open.call_count == 1 and not sleep.called
+    assert 0 < opener.open.call_args.kwargs["timeout"] <= .2
+    with pytest.raises(TimeoutError):
+        x._fetch_json(x.API, 30, "test")
+    assert opener.open.call_count == 4 and sleep.call_count == 2
+
+
+def test_tsv_confidence_watermarks_and_real_phrases():
+    rows = ["level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"]
+    for index, (word, conf, height) in enumerate([("Noise", 59, 30), ("Logo", 97, 8), ("Go on", 88, 30),
+                                                ("你好", 88, 30), ("4A ll", 88, 30)]):
+        rows.append(f"5\t1\t1\t1\t{index}\t1\t1\t1\t72\t{height}\t{conf}\t{word}")
+    assert ocr._lines("\n".join(rows), (1280, 720)) == ["Go on", "你好"]
+
+
+def test_doctor_failed_probe(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_binary", lambda *a: sys.executable)
+    monkeypatch.setattr(cli, "_installed", Mock(side_effect=subprocess.TimeoutExpired("secret", 5)))
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "secret" not in out and not json.loads(out)["tesseract"]["language_probe_ok"]
+
+
+def test_timeout_with_budget_left_attempts_frames(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **k: ResolveResult(platform="youtube", title="kept"))
+    monkeypatch.setattr(cli, "get_transcript", Mock(side_effect=TimeoutError("Cookie: secret")))
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **k: KeyframeResult(
+        frames=[KeyframeItem(index=1, path="sheet", size_bytes=10)]))
+    assert cli.main(["read", URL, "--keyframes-on-no-speech", "--progress"]) == 0
+    out, err = capsys.readouterr()
+    data = json.loads(out)
+    assert "secret" not in out + err
+    assert data["transcript"]["error"]["code"] == "timeout" and data["keyframes"]["ok"]
+    assert data["content_status"] == "visual" and data["partial_success"]
+
+
+@pytest.mark.parametrize("stage", ["vad", "model_load"])
+def test_backend_failure_json(tmp_path, monkeypatch, capsys, stage):
+    source = tmp_path / "clip"
+    source.touch()
+
+    class Samples(list):
+        min = max = lambda self: .5
+
+    transcript.clear_asr_model_cache()
+    monkeypatch.setattr(transcript, "_decode_audio", lambda *_: Samples([1]))
+    monkeypatch.setattr(transcript, "_speech_seconds", Mock(side_effect=RuntimeError("secret") if stage == "vad" else None,
+                                                             return_value=1))
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=Mock(side_effect=RuntimeError("secret"))))
+    assert cli.main(["transcript", str(source), "--asr", "--progress"]) == 1
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 1 and "secret" not in out + err
+    assert stage in json.loads(out)["error"]["message"]

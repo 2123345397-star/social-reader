@@ -90,6 +90,7 @@ def test_missing_language_pack(tmp_path, monkeypatch, stream):
         result = KeyframeResult()
         ocr.read_frames([(1, 0, tmp_path, None)], result, "tesseract", ["zh"], 10, None, "full")
         assert result.ocr_text is None and "chi_sim.traineddata" in result.warnings[0]
+        assert result.ocr_quality == "unavailable"
     assert len(calls) == 1
 
 
@@ -337,7 +338,7 @@ def test_ocr_full_or_failed_crop(tmp_path, monkeypatch, region):
     result = KeyframeResult()
     ocr.read_frames([(1, None, frame, None)], result, "tesseract", ["en"], 10, "ffmpeg", region)
     assert result.ocr_text == "slide"
-    assert calls == (["crop"] if region == "subtitle" else [])
+    assert calls == ["crop"]
 
 
 def test_b23_shared_redirect(monkeypatch):
@@ -352,3 +353,54 @@ def test_b23_shared_redirect(monkeypatch):
     assert bilibili.resolve_bilibili(short, ytdlp_extract=lambda *_: {"title": "ok"}).ok
     result = transcript.get_transcript(short, prefer_subtitles=False)
     assert result.canonical_url.endswith("av2?p=3") and calls == [short]
+
+
+@pytest.mark.parametrize("video_id", ["av1", "BV1xx411c7mQ"])
+def test_av1_missing_preserves_page_and_never_uses_av2(video_id):
+    import httpx
+
+    calls = []
+
+    def extract(url, opts):
+        calls.append(url)
+        if "/av1?" in url:
+            raise KeyError("bvid")
+        raise DownloadError("HTTP Error 412: video unavailable")
+
+    def respond(request):
+        assert request.url.params.get("aid") == "1" or request.url.params.get("bvid") == "BV1xx411c7mQ"
+        return httpx.Response(200, json={"code": -404})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = bilibili.resolve_bilibili(f"https://www.bilibili.com/video/{video_id}?p=3",
+                                           ytdlp_extract=extract, http_client=client, resolver=lambda _: ["8.8.8.8"])
+    assert calls[-1].endswith("/BV1xx411c7mQ?p=3") and all("BV1xx411c7mD" not in c for c in calls)
+    assert result.error.code == "not_found" and result.id == video_id
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_watermarked_transition_or_duplicate(tmp_path, duplicate):
+    video = tmp_path / "test.mp4"
+    if duplicate:
+        vf = "trim=start=3.3,setpts=PTS-STARTPTS,tpad=start_mode=clone:start_duration=3.3,hflip=enable='gte(t,3.3)'"
+    else:
+        vf = ("drawbox=c=0xf6f6f6:t=fill:enable='between(t,1.7,2.3)',"
+              "drawbox=x=4:y=4:w=60:h=24:c=0xc0c0c0:t=2,noise=alls=14:allf=t")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x240:rate=10",
+                    "-vf", vf, "-c:v", "mpeg4", "-q:v", "1", str(video)], check=True, timeout=30)
+    if not duplicate:
+        original = tmp_path / "before.jpg"
+        keyframes._extract("ffmpeg", video, original, 320, 2, 1, 10)
+        assert original.stat().st_size > 320 * 240 * .015
+        pixels, = keyframes._pixels("ffmpeg", [original], 10)
+        assert sum(pixels) / len(pixels) >= 235 and not keyframes._quality(pixels, None)[0]
+    result = keyframes.extract_keyframes(str(video), count=2 if duplicate else 1, output_dir=str(tmp_path))
+    assert result.ok and "probe_ms" in result.timings_ms
+    timestamps = [item.timestamp_sec for item in result.frames]
+    if duplicate:
+        assert timestamps[0] == 1 and 3.3 <= timestamps[1] < 4
+    else:
+        assert abs(timestamps[0] - 2) > .3
+    pixels = keyframes._pixels("ffmpeg", [Path(frame.path) for frame in result.frames], 10)
+    assert keyframes._quality(pixels[-1], pixels[0] if duplicate else None)[0]

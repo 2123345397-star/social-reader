@@ -12,11 +12,12 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 import httpx
 
 from .._media_cache import cached_lookup, stage
+from .._deadline import remaining
 from ..config import Settings
 from ..cookies import cookie_hint
 from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult, TranscriptResult
 from ..url_guard import (
-    Resolver, UrlGuardError, classify_network_error, guarded_public_media_download, resolve_proxy, system_ssl_context,
+    Resolver, UrlGuardError, retry_transient, classify_network_error, guarded_public_media_download, resolve_proxy, system_ssl_context,
 )
 from ._fields import epoch_utc, hashtags, http_url, identifier, integer, items, number, record, text
 from ._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, read_tracks
@@ -43,6 +44,10 @@ def _fetch_json(url: str, timeout: float, user_agent: str, *, trust_env_proxy: b
     tls = [HTTPSHandler(context=system_ssl_context())] if use_system_certs else []
     opener = build_opener(handler, _NoRedirects(), *tls)
     request = Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
+    return retry_transient(lambda: _open_json(opener, request, remaining(timeout)))
+
+
+def _open_json(opener, request, timeout):
     try:
         with opener.open(request, timeout=timeout) as response:
             body = response.read(4 * 1024 * 1024 + 1)
@@ -265,11 +270,11 @@ def resolve_x(
             if fetch_json is None:
                 status, payload = _public_post(path, settings, cache_enabled)
             else:
-                status, payload = fetch_json(f"{API}{path}", settings.timeout_sec)
+                status, payload = retry_transient(lambda: fetch_json(f"{API}{path}", remaining(settings.timeout_sec)))
         except HTTPError as exc:
             with exc:
                 return exc.code, {}
-        except (OSError, ValueError) as exc:
+        except (httpx.HTTPError, OSError, ValueError) as exc:
             err = classify_network_error(exc, label="FxEmbed (X)", trust_env_proxy=settings.trust_env_proxy,
                                          use_system_certs=settings.use_system_certs)
             raise UrlGuardError(err.code, err.message, err.hint) from None
@@ -284,7 +289,7 @@ def resolve_x(
     tweet = record(payload.get("tweet"))
     if status != 200 or not tweet:
         code: ErrorCode = {
-            401: "auth_required", 403: "auth_required", 404: "not_found", 429: "rate_limited",
+            401: "auth_required", 403: "auth_required", 404: "not_found", 410: "not_found", 412: "rate_limited", 429: "rate_limited",
         }.get(status, "upstream_error")
         message = {
             "auth_required": "FxEmbed could not access this post without a login.",
@@ -391,11 +396,11 @@ def fetch_x_subtitles(
             if fetch_json is None:
                 status, payload = _public_post(path, settings, http_client is None and resolver is None)
             else:
-                status, payload = fetch_json(f"{API}{path}", settings.timeout_sec)
+                status, payload = retry_transient(lambda: fetch_json(f"{API}{path}", remaining(settings.timeout_sec)))
     except UrlGuardError as exc:
         return TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
                                 error=ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint))
-    except (OSError, ValueError) as exc:
+    except (httpx.HTTPError, OSError, ValueError) as exc:
         err = classify_network_error(exc, label="FxEmbed (X)", trust_env_proxy=settings.trust_env_proxy,
                                      use_system_certs=settings.use_system_certs)
         return TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url, error=err)

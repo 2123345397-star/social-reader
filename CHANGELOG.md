@@ -2,6 +2,19 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.5] - 2026-12-28
+
+### Fixed
+- **Disable ONNX Runtime & ASR telemetry before VAD/Whisper init (`transcript.py`)**: Set `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `ORT_DISABLE_TELEMETRY=1`, and `HF_HUB_DISABLE_PROGRESS_BARS=1`, and invoked `onnxruntime.disable_telemetry_events()` inside the OS fd-1 stdout guard before Silero VAD or Whisper initialization, preventing non-essential Microsoft telemetry from tripping cloud security checks.
+- **Global shared deadlines, per-stage timeouts & bounded transient retries (`_deadline.py`, `url_guard.py`, `adapters/youtube.py`, `adapters/x.py`, `adapters/_ytdlp.py`)**: Added `ErrorCode="timeout"` with `ErrorInfo.stage`, raised default per-request timeout from `15s` to `30s` with a `90s` shared total budget (`--timeout` / `--total-timeout`), capped `yt-dlp` internal retries to `1`, bounded YouTube fast-path/fallback captions with `(connect, read)` timeouts, and added up to 2 backoff retries (`0.4s` / `1.0s`) for transient X SSL handshake/connection timeouts (never retrying auth/404/412/429/TLS verification errors).
+- **Accurate Bilibili risk-control & YouTube access-restriction classification (`adapters/bilibili.py`, `adapters/_ytdlp.py`, `cli.py`)**: Prioritized HTTP `412` / `-352` / `v_voucher` as `rate_limited` (distinguishing explicit API `-404` / `404` for `not_found`), halted redundant downstream calls on terminal resolve denials while preserving resolved metadata, and verified distinct `av1` (`BV1xx411c7mQ`) vs `av2` (`BV1xx411c7mD`) mappings with `?p=` retention.
+- **Pixel-level blank/transition & duplicate frame avoidance (`keyframes.py`)**: Replaced the JPEG byte-size-only check with a single batched `64×36` grayscale FFmpeg analysis scoring luminance, standard deviation, edge density, and adjacent-frame difference, reliably catching watermarked near-white transition frames and frozen duplicates within bounded retries.
+- **OCR CPU control & background noise filtering (`ocr.py`, `schemas.py`)**: Set `OMP_THREAD_LIMIT=1` per Tesseract subprocess (max 3 workers), capped `full` OCR input to 1280px grayscale, added `auto` OCR region mode, filtered low-confidence/corner-watermark/background gibberish, and added `ocr_quality` (`high` / `low` / `none` / `unavailable`).
+
+### Added
+- **Cloud one-shot mode, explicit Fake-IP, `doctor` command & optional `[asr]` extra (`cli.py`, `config.py`, `pyproject.toml`)**: Added `--cloud` (auto-trusts configured env proxies + system CAs while keeping TLS verification enabled and Fake-IP strictly opt-in via `--allow-fake-ip`), `social-reader doctor` sanitized JSON environment diagnostics, `[project.optional-dependencies] asr` (`faster-whisper>=1.1,<2`, `numpy>=1.26`; default install remains zero GPL/AGPL), and graceful `asr_unavailable` degradation to keyframes/OCR in `read`.
+- **Rich `ReadResult` content status, `--progress` stderr logging & `--lean` output (`schemas.py`, `cli.py`, `server.py`)**: Added `content_read`, `partial_success`, `content_status` (`transcript` / `visual` / `mixed` / `metadata_only` / `unavailable`), and per-stage `stages` statuses; added `--progress` sanitized stage/byte progress on `stderr` with full timing accounting (`resolve_ms`, `probe_ms`, `import_ms`, etc.); added `--lean` / `lean=True` omitting null fields and duplicate contact-sheet metadata; preferred muxed `<=720p` streams in compound `read` to minimize duplicate downloads.
+
 ## [0.2.4] - 2026-12-27
 
 ### Fixed

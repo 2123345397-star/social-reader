@@ -8,10 +8,11 @@ from typing import Any
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from .._deadline import remaining
 from ..config import Settings
 from ..cookies import with_cookie_access
 from ..schemas import Author, ErrorInfo, MediaItem, Platform, ResolveResult
-from ..url_guard import classify_network_error, exception_chain, validate_proxy_url
+from ..url_guard import classify_network_error, exception_chain, resolve_proxy
 from ._fields import epoch_utc, http_url, identifier, integer, items, number, record, text
 
 Extract = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -26,13 +27,10 @@ HTTP_STATUS = re.compile(r"(?:^|\bhttp(?:/\d(?:\.\d)?)?(?: error)?\s+|\bstatus(?
 def options(settings: Settings, platform: Platform, cookie: Path | None = None) -> dict[str, Any]:
     # Let yt-dlp send its native browser User-Agent to Bilibili instead of a custom bot UA.
     headers = {"Referer": BILIBILI_REFERER} if platform == "bilibili" else {}
-    explicit_proxy = settings.proxy_for(platform)
-    if explicit_proxy:
-        proxy_opts = {"proxy": validate_proxy_url(explicit_proxy, ("http", "https", "socks5", "socks5h"))}
-    elif settings.trust_env_proxy:
-        proxy_opts = {}
-    else:
-        proxy_opts = {"proxy": ""}
+    host = {"youtube": "www.youtube.com", "bilibili": "www.bilibili.com",
+            "x": "x.com", "douyin": "www.douyin.com"}.get(platform)
+    proxy = resolve_proxy(f"https://{host}/", ("http", "https", "socks5", "socks5h"),
+                          proxy_url=settings.proxy_for(platform), trust_env_proxy=settings.trust_env_proxy)
     return {
         **({"cookiefile": str(cookie)} if cookie else {}),
         "logger": PRIVATE_LOGGER,
@@ -41,10 +39,14 @@ def options(settings: Settings, platform: Platform, cookie: Path | None = None) 
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": settings.timeout_sec,
+        "socket_timeout": remaining(settings.timeout_sec),
+        "retries": 1,
+        "fragment_retries": 1,
+        "extractor_retries": 1,
+        "file_access_retries": 1,
         "nocheckcertificate": False,
         **({"compat_opts": {"no-certifi"}} if settings.use_system_certs else {}),
-        **proxy_opts,
+        "proxy": proxy or "",
         "cachedir": False,
         "http_headers": headers,
     }
@@ -62,23 +64,22 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
     settings = settings or Settings()
     failure = classify_network_error(exc, label=label, trust_env_proxy=settings.trust_env_proxy,
                                      use_system_certs=settings.use_system_certs)
-    if failure.code in {"dns_error", "tls_error"}:
-        return failure
     causes = list(exception_chain(exc))
     reason = " ".join(str(cause) for cause in causes).lower()
     statuses = {value for cause in causes for value in (getattr(cause, "status", None), getattr(cause, "code", None),
                                                         getattr(getattr(cause, "response", None), "status_code", None))
                 if isinstance(value, int)}
-    if not statuses:
-        statuses = {int(match[1]) for cause in causes for match in HTTP_STATUS.finditer(str(cause))}
+    statuses.update(int(match[1]) for cause in causes for match in HTTP_STATUS.finditer(str(cause)))
     risk_control = platform == "bilibili" and (
-        statuses & {412, -352} or re.search(r"precondition failed|(?<!\w)-352\b|\(352\)|风控|v_voucher|risk control", reason)
+        statuses & {412, -412, -352} or re.search(r"precondition failed|(?<!\w)-(?:352|412)\b|\(352\)|风控|v_voucher|risk control", reason)
     )
     if risk_control or 429 in statuses or "too many requests" in reason or "rate limit" in reason:
         return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests.",
                          hint=BILIBILI_LIMIT_HINT if platform == "bilibili" else None)
+    if failure.code in {"dns_error", "tls_error", "timeout"}:
+        return failure
     if statuses & {401, 403} or any(term in reason for term in (
-        "sign in", "sign-in", "login", "log in", "private", "blocked", "cookies", "members-only",
+        "sign in", "sign-in", "login", "log in", "private", "blocked", "cookies", "members-only", "not a bot", "bot detection",
     )):
         message = (
             f"{label} requires sign-in to access subtitles for this video."
@@ -88,9 +89,13 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
             code="auth_required", message=message,
             hint="YouTube often blocks datacenter IPs. Residential connections work best." if platform == "youtube" else None,
         )
-    if statuses & {404, 410} or any(term in reason for term in ("not found", "unavailable", "does not exist", "removed", "deleted")):
-        return ErrorInfo(code="not_found", message=f"{label} could not find this video.")
-    return failure
+    if platform == "bilibili":
+        if -404 not in statuses and not re.search(r"(?<!\w)-404\b", reason):
+            return failure
+    elif not (statuses & {404, 410} or any(term in reason for term in (
+            "not found", "does not exist", "removed", "deleted"))):
+        return failure
+    return ErrorInfo(code="not_found", message=f"{label} could not find this video.")
 
 
 def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str) -> ResolveResult:

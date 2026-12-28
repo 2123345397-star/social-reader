@@ -13,6 +13,7 @@ from .audio import MAX_AUDIO_EMBED_BYTES
 from .audio import extract_audio as read_audio
 from .config import Settings
 from .keyframes import extract_keyframes as read_keyframes
+from .schemas import output_payload
 from .transcript import get_transcript as read_transcript
 from .url_guard import UrlGuardError, guarded_public_image_bytes
 
@@ -57,6 +58,7 @@ def resolve_link(
     url_or_text: str,
     include_thread: bool = False,
     include_images: bool = False,
+    lean: bool = False,
     use_byo_cookie: bool = False,
 ) -> CallToolResult:
     """Read a public X/Twitter, Douyin, YouTube, or Bilibili post from a link or share text.
@@ -72,7 +74,7 @@ def resolve_link(
         if image_urls:
             images, extra_warnings = _load_post_images(image_urls, Settings.from_env(), result.platform)
             result.warnings.extend(extra_warnings)
-    return _tool_result(result.model_dump(mode="json"), images)
+    return _tool_result(output_payload(result, lean), images)
 
 
 @mcp.tool()
@@ -123,7 +125,8 @@ def extract_keyframes(
     use_byo_cookie: bool = False,
     ocr: bool = False,
     ocr_languages: list[str] | None = None,
-    ocr_region: Literal["subtitle", "full"] = "subtitle",
+    ocr_region: Literal["subtitle", "full", "auto"] = "subtitle",
+    lean: bool = False,
 ) -> CallToolResult:
     """Sample 1–12 JPEG frames from a social video or local file.
 
@@ -154,7 +157,7 @@ def extract_keyframes(
             ]
         except OSError:
             result.warnings.append("The generated images could not be read for embedding.")
-    return _tool_result(result.model_dump(mode="json"), images)
+    return _tool_result(output_payload(result, lean), images)
 
 
 @mcp.tool()

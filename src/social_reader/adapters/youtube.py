@@ -10,6 +10,7 @@ from requests.adapters import HTTPAdapter
 from youtube_transcript_api import FetchedTranscript, RequestBlocked, YouTubeTranscriptApi, YouTubeTranscriptApiException
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from .._deadline import budget, remaining
 from ..config import Settings
 from ..cookies import with_cookie_access
 from ..schemas import ErrorInfo, ResolveResult, TranscriptResult, TranscriptSegment
@@ -71,10 +72,13 @@ def resolve_youtube(
 def _fetch_transcript(video_id: str, languages: Sequence[str], settings: Settings) -> FetchedTranscript | None:
     class TimedSession(Session):
         def request(self, method, url, **kwargs):
-            kwargs.setdefault("timeout", settings.timeout_sec)
+            rem = remaining(min(20.0, settings.timeout_sec))
+            kwargs["timeout"] = (min(10.0, rem), rem)
             return super().request(method, url, **kwargs)
 
         def send(self, request, **kwargs):
+            rem = remaining(min(20.0, settings.timeout_sec))
+            kwargs["timeout"] = (min(10.0, rem), rem)
             proxy = resolve_proxy(
                 request.url, ("http", "https", "socks5", "socks5h"),
                 proxy_url=settings.proxy_for("youtube"), trust_env_proxy=settings.trust_env_proxy,
@@ -105,19 +109,24 @@ def _fetch_transcript(video_id: str, languages: Sequence[str], settings: Setting
                         return super().proxy_manager_for(proxy, **kwargs)
 
                 session.mount("https://", SystemCAAdapter())
+        remaining()
         tracks = list(YouTubeTranscriptApi(http_client=session).list(video_id))
         for language in languages:
             for track in tracks:
                 if track.language_code.casefold() == language.casefold():
+                    remaining()
                     return track.fetch()
+        remaining()
         return tracks[0].fetch() if tracks else None
 
 
 def _public_captions(video_id: str, languages: Sequence[str], settings: Settings,
                      transcript_fetcher: TranscriptFetcher | None, result: TranscriptResult) -> bool:
     try:
-        fetched = (transcript_fetcher(video_id, languages) if transcript_fetcher
-                   else _fetch_transcript(video_id, languages, settings))
+        with budget(min(20.0, settings.timeout_sec)):
+            fetched = (transcript_fetcher(video_id, languages) if transcript_fetcher
+                       else _fetch_transcript(video_id, languages, settings))
+            remaining()
         if fetched is not None:
             segments = []
             for snippet in fetched:
@@ -161,7 +170,10 @@ def fetch_youtube_subtitles(
     def attempt(cookie: Path | None) -> TranscriptResult:
         if cookie is None and _public_captions(video_id, languages, settings, transcript_fetcher, result):
             return result
+        if result.error and result.error.code == "ssrf_blocked":
+            return result
         try:
+            remaining()
             info = (ytdlp_extract or extract_info)(result.canonical_url, options(settings, "youtube", cookie) | {
                 "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
             })

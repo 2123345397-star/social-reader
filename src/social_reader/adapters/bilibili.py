@@ -9,6 +9,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.extractor.bilibili import BiliBiliIE as YtDlpBiliBiliIE
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from .._deadline import remaining
 from .._media_cache import short_link
 from ..config import Settings
 from ..cookies import with_cookie_access
@@ -19,6 +20,7 @@ from ..url_guard import (
     UrlGuardError,
     extract_url,
     guarded_stream,
+    retry_transient,
     resolve_redirects,
     validate_url,
 )
@@ -66,10 +68,11 @@ def retry_bv(url, extract, *args):
     try:
         return extract(url, *args)
     except (KeyError, DownloadError, ExtractorError) as exc:
-        if not isinstance(exc, KeyError) and "bvid" not in str(exc).lower():
+        if "bvid" not in str(exc).lower() or access_error(exc, "bilibili").code != "upstream_error":
             raise
         if not (alternate := _bv_url(url)):
             raise
+        remaining()
         return extract(alternate, *args)
 
 
@@ -105,8 +108,11 @@ class BiliBiliIE(YtDlpBiliBiliIE):
             note="Extracting subtitle metadata", headers=self._HEADERS,
         )
         data = record(record(response).get("data"))
-        if record(response).get("code") in (-352, "-352") or data.get("v_voucher"):
-            raise ExtractorError("Bilibili risk control (-352).", expected=True)
+        if (str(record(response).get("code")) in {"-352", "-412", "412"}
+                or record(response).get("v_voucher") or data.get("v_voucher")):
+            raise ExtractorError("Bilibili risk control.", expected=True)
+        if str(record(response).get("code")) == "-404":
+            raise ExtractorError("Bilibili confirmed missing video (-404).", expected=True)
         subtitles = record(data.get("subtitle"))
         tracks = {}
         for entry in items(subtitles.get("subtitles")):
@@ -149,7 +155,8 @@ def _public_view_fallback(
         "Accept": "application/json",
         "Accept-Encoding": "identity",
     }
-    try:
+
+    def request():
         with guarded_stream(
             "GET", view_url, timeout=settings.timeout_sec, domains=("bilibili.com",),
             client=http_client, resolver=resolver, headers=headers,
@@ -157,16 +164,29 @@ def _public_view_fallback(
             use_system_certs=settings.use_system_certs, proxy_url=settings.proxy_for("bilibili"),
         ) as response:
             if response.status_code != 200:
-                return None
+                response.raise_for_status()
             body = bytearray()
             for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                remaining()
                 body.extend(chunk)
                 if len(body) > 4 * 1024 * 1024:
                     return None
-        payload = record(json.loads(body.decode(response.encoding or "utf-8", errors="replace")))
-    except (UrlGuardError, httpx.HTTPError, OSError, ValueError):
-        return None
-    if payload.get("code") != 0:
+        return record(json.loads(body.decode(response.encoding or "utf-8", errors="replace")))
+
+    def failure(error):
+        return ResolveResult(ok=False, platform="bilibili", id=video_id, canonical_url=canonical_url, error=error)
+
+    try:
+        payload = retry_transient(request) or {}
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        error = access_error(exc, "bilibili", settings)
+        return failure(error) if error.code != "upstream_error" else None
+    code = str(payload.get("code"))
+    if code in {"-412", "-352", "412"} or payload.get("v_voucher") or record(payload.get("data")).get("v_voucher"):
+        return failure(access_error(ValueError("Bilibili risk control"), "bilibili", settings))
+    if code == "-404":
+        return failure(ErrorInfo(code="not_found", message="Bilibili confirmed this video does not exist."))
+    if code != "0":
         return None
     data = record(payload.get("data"))
     if not data:
@@ -230,7 +250,8 @@ def resolve_bilibili(
         if (
             not result.ok
             and result.error
-            and result.error.code == "rate_limited"
+            and (result.error.code == "rate_limited" or (result.error.code == "upstream_error" and
+                 re.search("unavailable|not found|404|bvid", result.error.message, re.I)))
             and (ytdlp_extract is None or http_client is not None)
         ):
             fallback = _public_view_fallback(

@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from .._media_cache import cached_lookup, short_link
+from .._deadline import remaining as time_left
 from ..config import Settings
 from ..cookies import cookie_header_for, cookie_hint, with_cookie_access
 from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult
@@ -20,6 +21,7 @@ from ..url_guard import (
     guarded_stream,
     matches_domain,
     resolve_redirects,
+    retry_transient,
     system_ssl_context,
     validate_url,
 )
@@ -163,12 +165,12 @@ def _api_post(
     options = {
         "headers": api_headers,
         "follow_redirects": False,
-        "timeout": settings.timeout_sec,
+        "timeout": time_left(settings.timeout_sec),
     }
     base = settings.douyin_api_base_url
 
     def fetch(client: httpx.Client) -> tuple[int, dict]:
-        deadline = monotonic() + settings.timeout_sec
+        deadline = monotonic() + time_left(settings.timeout_sec)
         response = client.get(
             f"{base}/api/v1/douyin/video",
             params={"aweme_id": post_id, "include_raw": "true", "wait": min(10, settings.timeout_sec / 2)},
@@ -184,7 +186,7 @@ def _api_post(
             if not task_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
                 return 202, {}
             while (remaining := deadline - monotonic()) > 0:
-                response = client.get(f"{base}/api/v1/tasks/{task_id}", **(options | {"timeout": remaining}))
+                response = client.get(f"{base}/api/v1/tasks/{task_id}", **(options | {"timeout": time_left(remaining)}))
                 if response.status_code != 200:
                     return response.status_code, {}
                 task = record(record(response.json()).get("data"))
@@ -233,6 +235,7 @@ def _mobile_page(
             return response.status_code, ""
         body = bytearray()
         for chunk in response.iter_bytes(chunk_size=64 * 1024):
+            time_left()
             body.extend(chunk)
             if len(body) > 4 * 1024 * 1024:
                 raise ValueError("The mobile share page exceeded the response size limit.")
@@ -288,7 +291,8 @@ def resolve_douyin(
                 if status != 200 or not post:
                     return error("upstream_error", f"The configured Douyin API returned HTTP {status} without usable post data.")
             else:
-                status, html = _mobile_page(kind, post_id, settings, http_client, resolver, cookie is not None)
+                status, html = retry_transient(lambda: _mobile_page(
+                    kind, post_id, settings, http_client, resolver, cookie is not None))
                 if status in {404, 410}:
                     return error("not_found", "The Douyin mobile share page could not find the post.")
                 if status == 429:

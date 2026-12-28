@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import httpx
 
+from ._deadline import remaining
 from ._media_cache import stage, timed
 from .adapters.douyin import resolve_douyin
 from .config import Settings
@@ -80,6 +81,8 @@ def _detect_scene_cuts(
         completed = subprocess.run(
             args, shell=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False,
         )
+    except subprocess.TimeoutExpired:
+        raise
     except (OSError, subprocess.SubprocessError):
         return []
     stderr = completed.stderr.decode("utf-8", errors="replace")
@@ -307,7 +310,8 @@ def extract_audio(
         def process(source: Path) -> AudioResult:
             if ffprobe:
                 try:
-                    duration = (probe_duration or _duration)(ffprobe, source, timeout)
+                    with stage(result, "probe_ms"):
+                        duration = (probe_duration or _duration)(ffprobe, source, remaining(timeout))
                     if duration and math.isfinite(duration) and duration > 0:
                         result.duration_sec = result.media_duration_sec = duration
                 except (OSError, subprocess.SubprocessError, ValueError):
@@ -321,7 +325,7 @@ def extract_audio(
             destination.mkdir(parents=True, exist_ok=True)
             mp3_path = destination / f"{run_id}-audio.mp3"
             with stage(result, "extract_ms"):
-                (mp3_extractor or _extract_mp3)(ffmpeg, source, mp3_path, start_val, clip_duration, timeout)
+                (mp3_extractor or _extract_mp3)(ffmpeg, source, mp3_path, start_val, clip_duration, remaining(timeout))
             if not mp3_path.is_file() or mp3_path.stat().st_size == 0:
                 raise UrlGuardError("upstream_error", "FFmpeg produced no readable audio track.")
             result.audio_path = str(mp3_path)
@@ -329,11 +333,13 @@ def extract_audio(
 
             if analyze_sync:
                 with stage(result, "decode_ms"):
-                    pcm = (pcm_decoder or _decode_pcm)(ffmpeg, source, start_val, clip_duration, timeout)
-                cuts = (scene_detector or _detect_scene_cuts)(ffmpeg, source, start_val, clip_duration, timeout)
-                result.analysis = analyze_pcm(
-                    pcm, 8000, offset_sec=start_val or 0.0, scene_cuts=cuts, include_events=include_events,
-                )
+                    pcm = (pcm_decoder or _decode_pcm)(ffmpeg, source, start_val, clip_duration, remaining(timeout))
+                with stage(result, "scene_ms"):
+                    cuts = (scene_detector or _detect_scene_cuts)(ffmpeg, source, start_val, clip_duration, remaining(timeout))
+                with stage(result, "analysis_ms"):
+                    result.analysis = analyze_pcm(
+                        pcm, 8000, offset_sec=start_val or 0.0, scene_cuts=cuts, include_events=include_events,
+                    )
                 if result.duration_sec and result.duration_sec > MAX_ANALYSIS_SEC and clip_duration is None:
                     result.warnings.append(
                         f"Audio beat and scene-cut analysis was capped to the first {int(MAX_ANALYSIS_SEC)} seconds."
@@ -348,7 +354,7 @@ def extract_audio(
                              "video" if analyze_sync else "audio", process, douyin_resolver=resolve_douyin)
     except UrlGuardError as exc:
         hint = "Use resolve_link to inspect the image URLs directly." if "image note" in exc.message else None
-        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint or hint)
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint or hint, stage=exc.stage)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         result.error = ErrorInfo(code="upstream_error", message="Could not extract or analyze the audio track.")
     return result

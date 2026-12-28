@@ -26,7 +26,7 @@ from social_reader.url_guard import UrlGuardError
 
 SCHEMA_KEYS = {
     "ok", "platform", "id", "canonical_url", "title", "author", "published_at", "text_content",
-    "tags", "public_metrics", "media_urls", "auth_mode_used", "warnings", "error",
+    "tags", "public_metrics", "timings_ms", "media_urls", "auth_mode_used", "warnings", "error",
 }
 
 
@@ -80,6 +80,8 @@ def test_stdio_tool_registration(tmp_path):
                 assert {tool.name for tool in (await client.list_tools()).tools} == {
                     "resolve_link", "get_transcript", "extract_keyframes", "extract_audio",
                 }
+                lean = await client.call_tool("resolve_link", {"url_or_text": "invalid", "lean": True})
+                assert "author" not in lean.structuredContent and lean.structuredContent["error"]["code"] == "invalid_input"
                 response = await client.call_tool("get_transcript", {"url_or_id": "12345"})
                 assert not response.isError
                 assert response.structuredContent["error"]["code"] == "invalid_input"

@@ -46,7 +46,7 @@ When you paste a Douyin share text, X thread, Bilibili link, or YouTube video in
 | Launches a heavy desktop browser and hits login walls / captchas | **Direct structured read** over public APIs &amp; share endpoints — **no browser launched** |
 | Misses long X Articles, photo alt-text, quoted media, and video speech | Extracts **full Markdown X Articles, inline/quoted images, timed speech captions**, and video frames |
 | Downloads huge videos or dumps 6 raw PNGs and duplicated cue arrays that blow up tokens | **Token-saving defaults**: compact JSON, `full_text`-only transcripts (`include_segments=false`), **1 tiled `contact_sheet` JPEG by default**, and concise A/V sync summaries (`include_events=false`) |
-| Bundles GPL scrapers or silently steals browser cookies | **Pure MIT, zero GPL/AGPL**, DNS-pinned SSRF guard, zero telemetry, optional isolated local `cookies.txt` |
+| Bundles GPL scrapers or silently steals browser cookies | **MIT, zero GPL/AGPL by default**, DNS-pinned SSRF guard, zero telemetry, optional isolated local `cookies.txt` |
 
 ---
 
@@ -58,15 +58,15 @@ Send this repository URL to **Antigravity, Claude Code, Codex, Meta Muse, OpenAI
 > **中文：** `按 https://github.com/2123345397-star/social-reader 仓库 README 里的安全安装提示词，给我装好 social-reader 并保存使用规则。`
 
 <details open>
-<summary><strong>Copy-paste prompt (English · zero <code>sudo</code>, persistent <code>~/.local/bin</code>, pinned <code>@v0.2.4</code>)</strong></summary>
+<summary><strong>Copy-paste prompt (English · zero <code>sudo</code>, persistent <code>~/.local/bin</code>, pinned <code>@v0.2.5</code>)</strong></summary>
 
 ```text
-Install `social-reader` v0.2.4 into user space (`$HOME/.local/bin`) with zero `sudo` and without modifying system Python or existing configs:
+Install `social-reader` v0.2.5 into user space (`$HOME/.local/bin`) with zero `sudo` and without modifying system Python or existing configs:
 
 1. If `uv` is missing, install it into `$HOME/.local/bin` (`curl -LsSf https://astral.sh/uv/install.sh | sh` on Linux/macOS, or follow docs.astral.sh/uv on Windows) and ensure it is on `PATH`.
-2. Run: `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.4"` (on ephemeral cloud VMs where `$HOME/.local/bin` resets on reconnect, run on demand with `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.4" social-reader ...` or re-run step 2 automatically).
-3. Verify with `social-reader --version` (should output `social-reader 0.2.4`).
-4. Save these rules permanently as my Skill / preference (if the platform supports Stdio MCP, also register `uvx --from git+https://github.com/2123345397-star/social-reader@v0.2.4 social-reader-mcp`):
+2. Run: `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.5"` (on ephemeral cloud VMs where `$HOME/.local/bin` resets on reconnect, run on demand with `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.5" social-reader ...` or re-run step 2 automatically).
+3. Verify with `social-reader --version` (should output `social-reader 0.2.5`).
+4. Save these rules permanently as my Skill / preference (if the platform supports Stdio MCP, also register `uvx --from git+https://github.com/2123345397-star/social-reader@v0.2.5 social-reader-mcp`):
    - Whenever I share X/Twitter, Douyin, Bilibili, or YouTube links, use `social-reader` (`resolve_link` / `get_transcript` / `extract_keyframes` / `extract_audio`, or CLI `social-reader resolve|transcript|keyframes|audio`) instead of opening a desktop browser.
    - Read text and speech transcripts first; skip keyframes on talking-head videos, and prefer `contact_sheet=true` (`--contact-sheet`) or `start_sec`/`end_sec` (`--start`/`--end`) when visual details matter.
    - Cloud VM networking: if this sandbox requires an egress proxy, custom root CA, or `198.18.0.0/15` Fake-IP DNS, export only the needed flags (`SOCIAL_READER_TRUST_ENV_PROXY=1`, `SOCIAL_READER_USE_SYSTEM_CERTS=1`, or `SOCIAL_READER_ALLOW_FAKE_IP=1`) while keeping TLS verification enabled.
@@ -79,13 +79,13 @@ Install `social-reader` v0.2.4 into user space (`$HOME/.local/bin`) with zero `s
 <summary><strong>直接复制提示词（中文版 · 适配 Meta Muse / OpenAI Dots / Gemini Agent / Claude Code / Codex）</strong></summary>
 
 ```text
-请用零 sudo、不修改系统 Python 和现有配置的方式，把 `social-reader` v0.2.4 安装到你的持久用户目录（`$HOME/.local/bin`）：
+请用零 sudo、不修改系统 Python 和现有配置的方式，把 `social-reader` v0.2.5 安装到你的持久用户目录（`$HOME/.local/bin`）：
 
 1. 如果本机还没有 `uv`，先装到用户目录：`curl -LsSf https://astral.sh/uv/install.sh | sh` 并确保 `$HOME/.local/bin` 在 `PATH` 中。
-2. 执行锁死版本的隔离安装（若重连会清空 `$HOME`，可每次直接 `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.4" social-reader ...` 按需运行或自动重装）：
-   `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.4"`
-3. 运行 `social-reader --version` 确认输出 `social-reader 0.2.4`。
-4. 请将以下规则长期保存为我的偏好/Skill（若平台支持 Custom MCP Stdio，也可直接配置 `uvx --from git+https://github.com/2123345397-star/social-reader@v0.2.4 social-reader-mcp`）：
+2. 执行锁死版本的隔离安装（若重连会清空 `$HOME`，可每次直接 `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.5" social-reader ...` 按需运行或自动重装）：
+   `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.5"`
+3. 运行 `social-reader --version` 确认输出 `social-reader 0.2.5`。
+4. 请将以下规则长期保存为我的偏好/Skill（若平台支持 Custom MCP Stdio，也可直接配置 `uvx --from git+https://github.com/2123345397-star/social-reader@v0.2.5 social-reader-mcp`）：
    - 以后我发 X/Twitter、抖音、B站、YouTube 链接时，优先调用 `social-reader resolve` / `social-reader transcript` / `social-reader keyframes --contact-sheet` / `social-reader audio`（或对应 MCP 工具），不要先打开桌面浏览器。
    - 长视频先读文案与说话逐字稿，纯口播默认不抽帧；需要看画面时优先用 `--contact-sheet` 拼图或配合 `--start`/`--end` 定点抽帧；需要听 BGM 或分析音画卡点节奏时调用 `extract_audio`。
    - 云端网络适配：若当前沙盒需要出口代理、系统/自签 CA 或 `198.18.0.0/15` Fake-IP DNS，仅按需开启对应环境变量（`SOCIAL_READER_TRUST_ENV_PROXY=1`、`SOCIAL_READER_USE_SYSTEM_CERTS=1` 或 `SOCIAL_READER_ALLOW_FAKE_IP=1`），始终保持 TLS 证书校验开启。
@@ -181,7 +181,7 @@ flowchart LR
 ### 1. Run directly via `uvx` (zero clone)
 
 ```bash
-uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.4" social-reader-mcp
+uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.5" social-reader-mcp
 ```
 
 ### 2. Add to Antigravity / Claude Code
@@ -195,7 +195,7 @@ Add to Antigravity (`~/.gemini/config/mcp_config.json`) or Claude Code (`.mcp.js
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/2123345397-star/social-reader@v0.2.4",
+        "git+https://github.com/2123345397-star/social-reader@v0.2.5",
         "social-reader-mcp"
       ]
     }
@@ -212,7 +212,7 @@ Add to Codex `config.toml`:
 command = "uvx"
 args = [
   "--from",
-  "git+https://github.com/2123345397-star/social-reader@v0.2.4",
+  "git+https://github.com/2123345397-star/social-reader@v0.2.5",
   "social-reader-mcp",
 ]
 ```
@@ -222,13 +222,25 @@ args = [
 ### 4. Standalone CLI &amp; Cloud Agents (Meta Muse / OpenAI Dots / Gemini Agent)
 
 ```bash
-uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.4"
+uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.5"
 
 social-reader resolve "https://x.com/jack/status/20"
 social-reader transcript "https://www.youtube.com/watch?v=jNQXAC9IVRw" --lang en --lang zh
 social-reader keyframes "https://www.douyin.com/video/<id>" --count 6 --contact-sheet
 social-reader audio "https://www.douyin.com/video/<id>"
 ```
+
+Run `social-reader doctor --cloud` to check binaries, OCR language packs, Python imports and network flags without exposing proxy or token values. These options require a build from this checkout until released.
+
+```sh
+social-reader read URL --cloud --asr --keyframes-on-no-speech --ocr --progress --lean
+```
+
+Use `--cloud` or `SOCIAL_READER_CLOUD=1` only with trusted environment proxies and system CAs. TLS verification stays on. Fake-IP DNS requires a separate `--allow-fake-ip` for a trusted TUN using `198.18.0.0/15`. Keep personal cookies out of cloud VMs.
+
+`--timeout 30` sets the request limit and `--total-timeout 90` sets one budget in seconds for the command. Override the defaults with `SOCIAL_READER_TIMEOUT` and `SOCIAL_READER_TOTAL_TIMEOUT`. Raise the total for a cold model download. `--progress` writes stage names, elapsed times and byte counts to stderr. Stdout carries one JSON object. `--lean` on read, resolve and keyframes omits nulls and repeated contact sheet details. Keep signed media URLs private.
+
+Check `content_read` before claiming to have read the content. `ok` includes metadata success. `content_status` distinguishes transcript, visual, mixed, metadata_only and unavailable. Text-only posts can have `content_read=true` from resolve alone. Inspect `partial_success`, `stages`, `timings_ms` and each error's `stage` for timeouts. Missing public subtitles, silence detected by VAD, absent audio and unavailable ASR are separate outcomes. A failed transcript can still yield a contact sheet. OCR uses the subtitle band by default. `--ocr-region auto` retries empty crops at full frame, capped at 1280 pixels wide. Check `ocr_quality` before relying on sparse text.
 
 Use `social-reader read URL --asr --keyframes-on-no-speech --ocr --ocr-lang zh` to share downloads in one process. It resolves the post, tries captions and optional ASR, then samples a contact sheet if transcription fails. Use `--keyframes` to always sample, `--no-transcript` to skip speech, or `--no-contact-sheet` for separate frames. OCR defaults to the subtitle band. Choose `--ocr-region full` for slides. The single JSON result has `ok=true` and exit code 0 if any stage succeeds. Check each stage for partial failures. Skipped stages are null.
 
@@ -237,8 +249,8 @@ Use `social-reader read URL --asr --keyframes-on-no-speech --ocr --ocr-lang zh` 
 When a rebuild clears `$HOME/.local/bin`, run on demand with `uvx`. For a CLI that must be on `PATH`, run the second command from your startup hook with `uv` and its tool bin directory on `PATH`.
 
 ```sh
-uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.4" social-reader resolve "https://x.com/jack/status/20"
-command -v social-reader >/dev/null 2>&1 || uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.4"
+uvx --from "git+https://github.com/2123345397-star/social-reader@v0.2.5" social-reader resolve "https://x.com/jack/status/20"
+command -v social-reader >/dev/null 2>&1 || uv tool install "git+https://github.com/2123345397-star/social-reader@v0.2.5"
 ```
 
 Enable only the network options your environment needs: `SOCIAL_READER_TRUST_ENV_PROXY=1` for a trusted global egress proxy, `SOCIAL_READER_<PLATFORM>_PROXY` (e.g. `SOCIAL_READER_DOUYIN_PROXY`, `SOCIAL_READER_BILIBILI_PROXY`) to route a single platform without touching others, `SOCIAL_READER_USE_SYSTEM_CERTS=1` for a custom OS root CA (auto-enabled when `SSL_CERT_FILE` is set), or `SOCIAL_READER_ALLOW_FAKE_IP=1` for trusted transparent DNS in `198.18.0.0/15`. For account-level MCP and persistent tool volumes, see the [Cloud Agent Setup Guide](docs/cloud-agents.md).
@@ -261,7 +273,7 @@ With FFmpeg and NumPy, silence and Silero VAD checks run before Whisper loads or
 
 On `no_transcript`, try `social-reader keyframes clip.mp4 --contact-sheet --ocr --ocr-lang zh`. OCR reads individual frames before tiling. Install Tesseract with the requested language data (`chi_sim` and `eng` for zh), or omit OCR and inspect the sheet. Set `SOCIAL_READER_TESSERACT_PATH` if needed.
 
-Set `allow_local_asr=true` (or `--asr`) to transcribe audio locally when subtitles are unavailable using an operator-installed `faster-whisper` backend (`SOCIAL_READER_ASR_MODEL=small`, `SOCIAL_READER_ASR_DEVICE=auto`, `SOCIAL_READER_ASR_COMPUTE_TYPE=int8`). A packaged `[asr]` extra is intentionally omitted from `uv.lock` because standard PyAV wheels bundle GPL-enabled FFmpeg ([PyAV build options](https://github.com/PyAV-Org/PyAV/blob/v19.1.0/scripts/build-deps)).
+Set `allow_local_asr=true` (or `--asr`) to transcribe audio locally when subtitles are unavailable using an operator-installed `faster-whisper` backend (`SOCIAL_READER_ASR_MODEL=small`, `SOCIAL_READER_ASR_DEVICE=auto`, `SOCIAL_READER_ASR_COMPUTE_TYPE=int8`). Use `uv sync --extra asr` from this checkout. The default installation has zero GPL/AGPL distributions under the CI audit. The optional `social-reader[asr]` extra installs `faster-whisper` and NumPy. Standard transitive PyAV (`av`) wheels bundle GPL-enabled FFmpeg unless built differently. External FFmpeg decoding does not change the wheel's license. See ([PyAV build options](https://github.com/PyAV-Org/PyAV/blob/v19.1.0/scripts/build-deps)).
 
 ### Optional Self-Hosted Douyin API
 Copy `.env.example` to `.env` and set `DOUYIN_API_BASE_URL=http://127.0.0.1:8000` pointing to a trusted [Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API) (Apache-2.0) deployment (optionally set `DOUYIN_API_TOKEN` to send an `Authorization: Bearer <token>` header strictly to that configured endpoint). The adapter calls v5.2+ `GET /api/v1/douyin/video` first (with async `202` task polling) and falls back to legacy `GET /api/hybrid/video_data` on HTTP 404/405.
@@ -286,7 +298,7 @@ Public no-login access is always tried first. Cookies are filtered to non-expire
 
 - **Intended Use**: Strictly for personal study, reading, and organizing material you are authorized to access. Bulk privacy scraping and commercial watermark-removed redistribution are out of scope.
 - **Defense in Depth**: Platform URL allowlist, hop-by-hop address pinning for direct guarded requests, verified TLS, FFmpeg protocol and container allowlists, zero telemetry and zero bundled credentials. A trusted egress proxy assumes responsibility for remote DNS and destination IP filtering. [Security boundaries](SECURITY.md)
-- **Pure MIT / Zero GPL**: This repository is [MIT-licensed](LICENSE), and CI verifies that `uv.lock` contains **zero GPL or AGPL packages** (`httpx` includes the MPL-2.0 CA bundle `certifi`).
+- **Pure MIT / Zero GPL**: This repository is [MIT-licensed](LICENSE), and CI verifies that the default development environment contains **zero GPL or AGPL packages** (`httpx` includes the MPL-2.0 CA bundle `certifi`).
 
 [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [Cloud Agents Guide](docs/cloud-agents.md)
 

@@ -14,7 +14,9 @@ Use `social-reader` (MCP tools or `social-reader` CLI) in a **text-first, token-
 3. **`extract_keyframes` / `social-reader keyframes` only when visuals matter**: Defaults to `contact_sheet=true` (1 tiled JPEG grid, saving ~75–83% vision tokens). Use `start_sec`/`end_sec` on long videos. Keep one MCP process to reuse loaded Whisper models and temporary downloads (300 s TTL; `SOCIAL_READER_MEDIA_CACHE_TTL=0` disables caching).
 4. **`extract_audio` / `social-reader audio` for BGM / beat sync**: Defaults to compact summary (`estimated_bpm`, `beat_count`, `scene_cut_count`, `av_sync_ratio`, `pacing_summary`); set `include_events=true` / `--events` or `include_audio=true` (≤5 MB MP3) only when needed.
 
-CLI shortcut **`social-reader read URL --asr --keyframes-on-no-speech --ocr`** reuses downloads and returns one JSON object. OCR defaults to subtitles. Use `--ocr-region full` for slides.
+Run `social-reader doctor --cloud` to check tools and network flags. Use `--cloud` only for trusted environment proxies and system CAs. Add `--allow-fake-ip` separately only on trusted Fake-IP VMs.
+
+`social-reader read URL --cloud --asr --keyframes-on-no-speech --ocr --lean --progress` reuses downloads. Progress goes to stderr. Check `content_read`, `content_status`, `partial_success` and `stages` before claiming success. Use `--ocr-region auto` for slides. Increase `--total-timeout` for long jobs.
 
 ## Errors & security boundaries
 

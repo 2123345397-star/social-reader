@@ -13,6 +13,7 @@ import httpx
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from ._deadline import downloaded, remaining
 from ._media_cache import cached_media, stage as measure, timed
 from .adapters._fields import number
 from .adapters._ytdlp import access_error, options
@@ -30,8 +31,8 @@ VideoDownloader = Callable[[str, Path, dict], Path]
 DurationProber = Callable[[str, Path, float], float | None]
 FrameExtractor = Callable[[str, Path, Path, int, float | None, int, float], None]
 SheetComposer = Callable[[str, list[Path], Path, int, float], None]
-VIDEO_FORMAT = "best[height<=720][ext=mp4]/best[height<=720]/best/bestvideo[height<=720]"
-MUXED_FORMAT = "best[height<=720]/best"
+VIDEO_FORMAT = "best[height<=720][ext=mp4]/best[height<=720]/bestvideo[height<=720]"
+MUXED_FORMAT = "best[height<=720]/bestaudio"
 # Decode self-contained video containers only. Playlist/concat demuxers can open additional inputs.
 INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist",
                  "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg,asf,h264,hevc,m4v,mjpeg"]
@@ -39,6 +40,7 @@ INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist",
 
 def _download_video(url: str, directory: Path, opts: dict, result, factory=YoutubeDL):
     def check_size(progress: dict) -> None:
+        downloaded(progress.get("downloaded_bytes") or 0)
         if (progress.get("downloaded_bytes") or 0) > MEDIA_LIMIT:
             raise DownloadError("The video exceeds the size limit.")
 
@@ -94,13 +96,15 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                 try:
                     return retry_bv(url, fetch) if platform == "bilibili" else fetch(url)
                 except (DownloadError, ExtractorError, OSError, ValueError, KeyError) as exc:
-                    if platform == "x" and downloader is None and cookie is None:
+                    error = access_error(exc, platform, settings)
+                    if (platform == "x" and downloader is None and cookie is None
+                            and error.code not in {"tls_error", "rate_limited"}):
                         with measure(result, "resolve_ms"):
                             post = resolve_x(url, settings=settings, fetch_json=x_fetch_json,
                                              cache_enabled=client is None and resolver is None)
                         if post.ok and any(m.type == "video" for m in post.media_urls):
                             return direct(post, download_x_video)
-                    result.error = access_error(exc, platform, settings)
+                    result.error = error
                     return None
 
             path = cached_media(result, settings, tmp, kind, download,
@@ -122,7 +126,7 @@ def _binary(name: str, configured: str | None) -> str | None:
 
 def _run(args: list[str], timeout: float, cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(args, shell=False, stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=timeout, cwd=cwd, check=True)
+                          timeout=remaining(timeout), cwd=cwd, check=True)
 
 
 def _duration(ffprobe: str, video: Path, timeout: float) -> float | None:
@@ -173,25 +177,61 @@ def _jpeg_size(path: Path) -> tuple[int, int] | None:
     return None
 
 
-def _avoid_blank(frame, size, timestamp, start, slot, extract, ffmpeg, video, width, timeout):
-    best = frame.stat().st_size
-    if best < 100 or best >= max(512, size[0] * size[1] * 0.015):
-        return timestamp, size
-    chosen = timestamp
-    step = min(0.8, slot / 5)
-    for offset in (step, -step, 2 * step, -2 * step):
-        alt = round(timestamp + offset, 3)
-        if alt == timestamp or not start < alt < start + slot:
-            continue
-        trial = frame.with_suffix(f".{alt}.jpg")
-        try:
-            extract(ffmpeg, video, trial, width, alt, 1, timeout)
-            if trial.stat().st_size > best and (trial_size := _jpeg_size(trial)):
-                trial.replace(frame)
-                best, chosen, size = frame.stat().st_size, alt, trial_size
-        except (OSError, subprocess.SubprocessError):
-            continue
-    return chosen, size
+def _pixels(ffmpeg, paths, timeout):
+    # Staged JPEGs share dimensions. Feed one MJPEG stream without opening any URLs.
+    if not paths or any(path.stat().st_size <= 100 for path in paths):
+        return []
+    try:
+        raw = subprocess.run(
+            [ffmpeg, "-v", "error", "-protocol_whitelist", "pipe", "-f", "mjpeg", "-i", "pipe:0",
+             "-vf", "scale=64:36,format=gray", "-f", "rawvideo", "pipe:1"],
+            input=b"".join(path.read_bytes() for path in paths), capture_output=True,
+            timeout=remaining(timeout), check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    n = 64 * 36
+    return [raw[i:i+n] for i in range(0, len(raw), n)] if len(raw) == n * len(paths) else []
+
+
+def _quality(pixels, previous):
+    mean = sum(pixels) / len(pixels)
+    std = math.sqrt(max(0, sum(x*x for x in pixels) / len(pixels) - mean*mean))
+    edges = sum(abs(pixels[i] - pixels[i-1]) + abs(pixels[i] - pixels[i-64]) > 18
+                for i in range(65, len(pixels)) if i % 64) / (63 * 35)
+    diff = sum(abs(a-b) for a, b in zip(pixels, previous)) / len(pixels) if previous else 255
+    bad = std < 18 or edges < .05 or ((mean >= 235 or mean <= 20) and edges < .12) or diff < 7
+    return not bad, edges * 100 + std - abs(mean - 128) / 4 + min(diff, 50)
+
+
+def _avoid_blank(frames, start, slot, extract, ffmpeg, video, width, timeout):
+    samples = _pixels(ffmpeg, [frame[2] for frame in frames], timeout)
+    previous = None
+    step = min(.8, slot / 5)
+    for pos, pixels in enumerate(samples):
+        index, timestamp, path, size = frames[pos]
+        if not _quality(pixels, previous)[0]:
+            trials = []
+            for offset in (step, -step, 2 * step, -2 * step):
+                alt = round(timestamp + offset, 3)
+                if alt == timestamp or not start + (index-1)*slot < alt < start + index*slot:
+                    continue
+                trial = path.with_suffix(f".{alt}.jpg")
+                try:
+                    extract(ffmpeg, video, trial, width, alt, 1, remaining(timeout))
+                    if trial_size := _jpeg_size(trial):
+                        trials.append((alt, trial, trial_size))
+                except (OSError, subprocess.CalledProcessError):
+                    continue
+            alternatives = _pixels(ffmpeg, [trial for _, trial, _ in trials], timeout)
+            if alternatives:
+                best = max(range(len(alternatives)), key=lambda i: _quality(alternatives[i], previous))
+                if _quality(alternatives[best], previous)[0]:
+                    alt, trial, size = trials[best]
+                    trial.replace(path)
+                    frames[pos] = (index, alt, path, size)
+                    pixels = alternatives[best]
+        previous = pixels
 
 
 def _compose_sheet(ffmpeg: str, frames: list[Path], output: Path, max_width: int, timeout: float) -> None:
@@ -251,7 +291,8 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
                   sheet_composer: SheetComposer | None) -> KeyframeResult:
     if ffprobe:
         try:
-            duration = (probe_duration or _duration)(ffprobe, video, timeout)
+            with measure(result, "probe_ms"):
+                duration = (probe_duration or _duration)(ffprobe, video, remaining(timeout))
             if duration and math.isfinite(duration) and duration > 0:
                 result.duration_sec = result.media_duration_sec = duration
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -278,20 +319,21 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
                 for i, t in enumerate(timestamps, 1):
                     try:
                         frame = stage / f"frame-{i:02}.jpg"
-                        extract(ffmpeg, video, frame, width, t, 1, timeout)
+                        extract(ffmpeg, video, frame, width, t, 1, remaining(timeout))
+                    except subprocess.TimeoutExpired:
+                        raise
                     except (OSError, subprocess.SubprocessError):
                         continue
             else:
                 timestamps = [None] * count
-                extract(ffmpeg, video, stage / "frame-%02d.jpg", width, start_sec, count, timeout)
+                extract(ffmpeg, video, stage / "frame-%02d.jpg", width, start_sec, count, remaining(timeout))
             extracted: list[tuple[int, float | None, Path, tuple[int, int]]] = []
             for i, t in enumerate(timestamps, 1):
                 candidate = stage / f"frame-{i:02}.jpg"
                 if candidate.is_file() and (size := _jpeg_size(candidate)):
-                    if t is not None:
-                        t, size = _avoid_blank(candidate, size, t, window_start + (i - 1) * slot, slot,
-                                               extract, ffmpeg, video, width, timeout)
                     extracted.append((i, t, candidate, size))
+            if result.duration_sec:
+                _avoid_blank(extracted, window_start, slot, extract, ffmpeg, video, width, timeout)
             if not extracted:
                 raise UrlGuardError("upstream_error", "FFmpeg produced no readable JPEG frames.")
         texts = {}
@@ -302,7 +344,7 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
         if contact_sheet:
             sheet_stage = stage / "contact-sheet.jpg"
             with measure(result, "compose_ms"):
-                (sheet_composer or _compose_sheet)(ffmpeg, [item[2] for item in extracted], sheet_stage, max_width, timeout)
+                (sheet_composer or _compose_sheet)(ffmpeg, [item[2] for item in extracted], sheet_stage, max_width, remaining(timeout))
             sheet_size = _jpeg_size(sheet_stage) if sheet_stage.is_file() else None
             if not sheet_size:
                 raise UrlGuardError("upstream_error", "FFmpeg did not produce a readable contact sheet.")
@@ -333,12 +375,12 @@ def extract_keyframes(
     resolver: Resolver | None = None, video_downloader: VideoDownloader | None = None,
     probe_duration: DurationProber | None = None, frame_extractor: FrameExtractor | None = None,
     sheet_composer: SheetComposer | None = None, ocr: bool = False, ocr_languages: list[str] | None = None,
-    ocr_region: Literal["subtitle", "full"] = "subtitle",
+    ocr_region: Literal["subtitle", "full", "auto"] = "subtitle",
 ) -> KeyframeResult:
     result = KeyframeResult(ok=False)
     try:
-        if ocr_region not in ("subtitle", "full"):
-            raise UrlGuardError("invalid_input", "ocr_region must be subtitle or full.")
+        if ocr_region not in ("subtitle", "full", "auto"):
+            raise UrlGuardError("invalid_input", "ocr_region must be subtitle, full or auto.")
         if type(count) is not int or not 1 <= count <= 12:
             raise UrlGuardError("invalid_input", "count must be an integer from 1 to 12.")
         if type(max_width) is not int or not 128 <= max_width <= 2048:
@@ -398,7 +440,7 @@ def extract_keyframes(
                              "frames", frames)
     except UrlGuardError as exc:
         hint = "Use resolve_link to inspect the image URLs directly." if "image note" in exc.message else None
-        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint or hint)
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint or hint, stage=exc.stage)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         result.error = ErrorInfo(code="upstream_error", message="Could not read the video or write its JPEG frames.")
     return result

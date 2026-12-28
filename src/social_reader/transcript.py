@@ -17,6 +17,7 @@ import httpx
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from ._deadline import progress
 from ._media_cache import short_link, stage, timed
 from .adapters import detect_platform, routed_url
 from .adapters._fields import number, text
@@ -37,7 +38,7 @@ from .url_guard import (DOMAINS, MEDIA_LIMIT, URL_PATTERN, Resolver, UrlGuardErr
 AudioDownloader = Callable[[str, Path, dict], Path]
 AsrTranscriber = Callable[..., tuple[Iterable[TranscriptSegment], str | None]]
 ID_HINT = "Provide a supported video link, a Bilibili BV/av ID, or a platform-prefixed ID such as yt:<id>."
-ASR_HINT = "Local ASR requires a separately installed faster-whisper backend."
+ASR_HINT = "Install social-reader[asr] for local faster-whisper support."
 
 
 def _id_url(value: str) -> str:
@@ -146,6 +147,7 @@ class _NoAudioTrackError(Exception):
 
 
 def _no_audio(result):
+    result.asr_status = "no_audio_track"
     result.error = ErrorInfo(code="no_transcript", message="The video has no audio track.",
                              hint="Use extract_keyframes (contact_sheet=true) or OCR to inspect on-screen text.")
     return result
@@ -183,6 +185,16 @@ def _decode_audio(audio, settings, *, probe_only=False):
     return np.frombuffer(pcm, dtype="<f4")
 
 
+def _disable_asr_telemetry():
+    for key in ("HF_HUB_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ORT_DISABLE_TELEMETRY",
+                "HF_HUB_DISABLE_PROGRESS_BARS"):
+        os.environ.setdefault(key, "1")
+    with _native_stdout_to_stderr(), suppress(Exception):
+        import onnxruntime as ort
+
+        ort.disable_telemetry_events()
+
+
 def _speech_seconds(samples):
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -199,6 +211,8 @@ def _accepts(func, **kwargs):
 
 
 def _asr_error(exc, result, settings):
+    if isinstance(exc, UrlGuardError):
+        return ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
     causes = list(exception_chain(exc))
     detail = " ".join(f"{type(e).__module__} {e}" for e in causes).lower()
     if "socksio" in detail or "socks proxy" in detail:
@@ -213,6 +227,9 @@ def _asr_error(exc, result, settings):
     error = classify_network_error(exc, label="Hugging Face", trust_env_proxy=settings.trust_env_proxy,
                                    use_system_certs=settings.use_system_certs)
     step = next(reversed(result.timings_ms), "import").removesuffix("_ms")
+    if error.code == "timeout":
+        error.stage = step
+        return error
     if error.code != "upstream_error" or any(isinstance(e, (httpx.HTTPError, ConnectionError, TimeoutError))
                                              for e in causes) or "huggingface" in detail:
         error.message = f"Hugging Face model download failed ({error.code})."
@@ -255,6 +272,7 @@ def _recognize(audio, result, settings, language, custom):
                 with stage(result, "vad_ms"):
                     if (not len(samples) or max(abs(samples.min()), abs(samples.max())) < 1e-4
                             or _speech_seconds(samples) < 0.5):
+                        result.asr_status = "no_speech_vad"
                         result.error = ErrorInfo(
                             code="no_transcript",
                             message="No speech was detected in the audio track (skipped local ASR after VAD).",
@@ -292,7 +310,7 @@ def get_transcript(
     transcript_fetcher: TranscriptFetcher | None = None, ytdlp_extract: Extract | None = None,
     subtitle_downloader: SubtitleDownloader | None = None,
     audio_downloader: AudioDownloader | None = None, asr_transcriber: AsrTranscriber | None = None,
-    x_fetch_json: FetchJSON | None = None, asr_model: str | None = None,
+    prefer_muxed: bool = False, x_fetch_json: FetchJSON | None = None, asr_model: str | None = None,
 ) -> TranscriptResult:
     result = TranscriptResult(ok=False, platform="unknown")
     try:
@@ -332,12 +350,18 @@ def get_transcript(
     if prefer_subtitles:
         routing_ms = result.timings_ms["resolve_ms"]
         started = perf_counter()
+        progress("subtitles start")
 
         def record_timings(target):
             resolve_ms = result.timings_ms["resolve_ms"]
             target.timings_ms["resolve_ms"] = resolve_ms
             elapsed_ms = round((perf_counter() - started) * 1000)
             target.timings_ms["subtitles_ms"] = max(0, elapsed_ms - (resolve_ms - routing_ms))
+            code = target.error.code if target.error else "no_transcript"
+            target.subtitle_status = "ok" if target.ok else ("no_public_subtitles" if code == "no_transcript" else code)
+            if target.error and code == "timeout":
+                target.error.stage = "subtitles"
+            progress(f"subtitles done {elapsed_ms}ms {target.subtitle_status}")
 
         if platform == "youtube":
             target = fetch_youtube_subtitles(
@@ -386,7 +410,10 @@ def get_transcript(
             target = result
         record_timings(target)
         result = target
-        if result.ok or (result.error and result.error.code == "ssrf_blocked"):
+        if result.ok or (result.error and (
+            result.error.code in {"ssrf_blocked", "tls_error", "rate_limited", "not_found"} or
+            (result.error.code == "auth_required" and "subtitle" not in result.error.message.lower())
+        )):
             return result
         if not allow_local_asr and result.error and result.error.code != "no_transcript":
             return result
@@ -403,19 +430,22 @@ def get_transcript(
             return with_cookie_access(platform, settings, True, result, lambda _: result)
         return result
 
+    result.asr_status = "attempted"
     if asr_transcriber is None:
-        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
         try:
             with stage(result, "import_ms"), _native_stdout_to_stderr():
+                _disable_asr_telemetry()
                 from faster_whisper import WhisperModel  # noqa: F401 - fail before media download
         except Exception as exc:
             result.error = _asr_error(exc, result, settings)
-            if local:
+            if local and result.error.code != "timeout":
                 try:
-                    with stage(result, "decode_ms"), suppress(OSError, subprocess.SubprocessError):
+                    with stage(result, "decode_ms"), suppress(OSError, subprocess.CalledProcessError):
                         _decode_audio(local, settings, probe_only=True)
                 except _NoAudioTrackError:
                     return _no_audio(result)
+                except UrlGuardError as timeout:
+                    result.error = _asr_error(timeout, result, settings)
             return result
 
     preferred = next((tag.strip() for tag in languages or [] if tag.strip()), "")
@@ -429,11 +459,12 @@ def get_transcript(
     from .keyframes import _remote_media
 
     try:
+        muxed = prefer_muxed and platform in {"x", "youtube", "bilibili"} and not audio_downloader
         return _remote_media(result, settings, use_byo_cookie or result.auth_mode_used == "byo_cookie",
-                             http_client, resolver, audio_downloader, "audio", recognize,
-                             asr_download=_download_audio, x_fetch_json=x_fetch_json)
+                             http_client, resolver, audio_downloader, "video" if muxed else "audio", recognize,
+                             asr_download=None if muxed else _download_audio, x_fetch_json=x_fetch_json)
     except UrlGuardError as exc:
-        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
     except Exception as exc:
         result.error = _asr_error(exc, result, settings)
     return result

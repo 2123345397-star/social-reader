@@ -1,15 +1,28 @@
 import argparse
 import json
+import math
+import os
+import subprocess
 import sys
 from collections.abc import Sequence
+from concurrent.futures import Future
+from contextvars import copy_context
+from dataclasses import replace
+from importlib import import_module
+from threading import Thread
 from time import perf_counter
+from urllib.request import getproxies_environment
 
 from . import __version__
 from .adapters import resolve_link
 from .audio import extract_audio
-from .keyframes import extract_keyframes
-from .schemas import ReadResult
-from .transcript import _native_stdout_to_stderr, get_transcript
+from ._deadline import budget, operation, progress, remaining, timeout_error
+from .config import CA_ENV, Settings
+from .keyframes import _binary, extract_keyframes
+from .ocr import _installed
+from .schemas import AudioResult, ErrorInfo, KeyframeResult, ReadResult, ResolveResult, TranscriptResult, output_payload
+from .transcript import _disable_asr_telemetry, _native_stdout_to_stderr, get_transcript
+from .url_guard import UrlGuardError, classify_network_error
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -53,7 +66,24 @@ def _build_parser() -> argparse.ArgumentParser:
     read.add_argument("--keyframes-on-no-speech", action="store_true", help="Sample if transcription fails.")
     _speech_options(read)
     _frame_options(read, sheet=True)
+    doctor = sub.add_parser("doctor", help="Check local tools and sanitized cloud settings.")
+    for command in (p_resolve, p_transcript, p_frames, p_audio, read, doctor):
+        command.add_argument("--cloud", action="store_true", help="Trust environment proxies and system CAs.")
+        command.add_argument("--allow-fake-ip", action="store_true", help="Trust Fake-IP DNS in 198.18.0.0/15.")
+        if command != doctor:
+            command.add_argument("--timeout", type=_seconds, help="Request timeout in seconds (default 30).")
+            command.add_argument("--total-timeout", type=_seconds, help="Total seconds for all stages (default 90).")
+            command.add_argument("--progress", action="store_true", help="Report stage timings to stderr.")
+    for command in (p_resolve, p_frames, read):
+        command.add_argument("--lean", action="store_true", help="Omit nulls and redundant sheet metadata.")
     return parser
+
+
+def _seconds(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("Expected a positive finite number of seconds.")
+    return seconds
 
 
 def _speech_options(p_transcript):
@@ -72,7 +102,7 @@ def _frame_options(p_frames, sheet=False):
     p_frames.add_argument("--contact-sheet", action=argparse.BooleanOptionalAction, default=sheet, help="Tile sampled frames into a single JPEG grid.")
     p_frames.add_argument("--ocr", action="store_true", help="Read on-screen text using Tesseract.")
     p_frames.add_argument("--ocr-lang", action="append", help="OCR language, e.g. zh or en (repeatable).")
-    p_frames.add_argument("--ocr-region", choices=("subtitle", "full"), default="subtitle")
+    p_frames.add_argument("--ocr-region", choices=("subtitle", "full", "auto"), default="subtitle")
     p_frames.add_argument("--out", default=None, help="Optional output directory for generated JPEGs.")
 
 
@@ -84,38 +114,183 @@ def main(argv: Sequence[str] | None = None) -> int:
             pass
 
     args = _build_parser().parse_args(argv)
-    with _native_stdout_to_stderr():
-        result = _execute(args)
-    print(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")))
-    return 0 if result.ok else 1
+    # Retain the JSON stream even if a native library is still holding fd 1 at expiry.
+    args.console = argv is None
+    output = os.fdopen(os.dup(1), "w", encoding="utf-8") if args.console else sys.stdout
+    try:
+        settings = Settings.from_env()
+        overrides = {key: value for key, value in {
+            "timeout_sec": getattr(args, "timeout", None), "total_timeout_sec": getattr(args, "total_timeout", None),
+            "cloud_mode": args.cloud, "allow_fake_ip": args.allow_fake_ip,
+        }.items() if value}
+        settings = replace(settings, **overrides)
+        args.settings = settings
+        if args.command == "doctor":
+            with _native_stdout_to_stderr():
+                payload = _doctor(settings)
+        else:
+            with budget(settings.total_timeout_sec, args.progress):
+                result = _execute(args)
+            payload = output_payload(result, getattr(args, "lean", False))
+    except (OSError, ValueError):
+        payload = {"ok": False, "error": {"code": "invalid_input", "message": "Check social-reader settings."}}
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), file=output, flush=True)
+    if args.console:
+        output.close()
+    return 0 if payload["ok"] else 1
+
+
+def _doctor(settings):
+    tools = {}
+    for name in ("ffmpeg", "ffprobe", "tesseract"):
+        path = _binary(name, getattr(settings, name + "_path"))
+        tools[name] = {"available": bool(path), "path": path}
+    tess = tools["tesseract"]
+    path = tess["path"]
+    try:
+        langs = _installed(path, os.stat(path).st_mtime_ns, os.getenv("TESSDATA_PREFIX")) if path else None
+    except (OSError, subprocess.TimeoutExpired):
+        langs = None
+    tess["languages"] = sorted(langs or [])
+    tess["language_probe_ok"] = langs is not None
+    _disable_asr_telemetry()
+    packages = {}
+    for name in ("faster_whisper", "numpy", "onnxruntime", "socksio"):
+        try:
+            import_module(name)
+            packages[name] = True
+        except Exception:
+            packages[name] = False
+    network = {name: getattr(settings, name) for name in
+               ("cloud_mode", "trust_env_proxy", "use_system_certs", "allow_fake_ip")}
+    network["env_proxy_present"] = bool(getproxies_environment().keys() & {"http", "https", "all"})
+    network["custom_ca_env_present"] = any(os.getenv(k) for k in CA_ENV)
+    return dict(ok=True, version=__version__, python=sys.version.split()[0], **tools, asr=packages, network=network)
+
+
+def _call(args, name, func, timings):
+    started = perf_counter()
+    progress(f"{name} start")
+
+    def invoke():
+        with _native_stdout_to_stderr():
+            return func()
+
+    try:
+        with operation(name, check_after=False):
+            if args.console:
+                # Native inference and DNS may ignore socket timeouts. Only the one-shot
+                # executable may abandon a call. Never leave work running in a library host.
+                future = Future()
+
+                def run():
+                    try:
+                        future.set_result(invoke())
+                    except BaseException as exc:
+                        future.set_exception(exc)
+
+                Thread(target=copy_context().run, args=(run,), daemon=True).start()
+                result = future.result(timeout=remaining())
+            else:
+                result = invoke()
+            if result.ok:
+                remaining()
+    except Exception as exc:
+        if isinstance(exc, UrlGuardError):
+            error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage or name)
+        elif isinstance(exc, TimeoutError):
+            error = timeout_error(name)
+        else:
+            error = classify_network_error(exc, label=name)
+            if error.code == "upstream_error":
+                error = ErrorInfo(code="upstream_error", message=f"Could not complete {name}.")
+        model = {"resolve": ResolveResult, "transcript": TranscriptResult,
+                 "keyframes": KeyframeResult, "audio": AudioResult}[name]
+        result = model(ok=False, platform="unknown", error=error)
+    elapsed = round((perf_counter() - started) * 1000)
+    timings[name + "_ms"] = elapsed
+    code = "ok"
+    if not result.ok:
+        code = result.error.code if result.error else "failed"
+        if code == "timeout":
+            result.error.stage = result.error.stage or name
+            result.timings_ms.setdefault("total_ms", elapsed)
+    progress(f"{name} done {elapsed}ms {code}")
+    return result
 
 
 def _execute(args):
+    started = perf_counter()
+    timings = {}
     if args.command in ("resolve", "read"):
-        started = perf_counter()
-        post = resolve_link(args.url_or_text, include_thread=args.thread, use_byo_cookie=args.byo_cookie)
+        post = _call(args, "resolve", lambda: resolve_link(
+            args.url_or_text, include_thread=args.thread, use_byo_cookie=args.byo_cookie, settings=args.settings), timings)
         if args.command == "resolve":
             return post
         source = post.canonical_url if post.ok and post.canonical_url else args.url_or_text
-        speech = None if args.no_transcript else _speech(args, source)
+        blocked = post.error and post.error.code in {"ssrf_blocked", "tls_error", "auth_required", "rate_limited", "not_found"}
+        speech = None if args.no_transcript or blocked else _call(args, "transcript", lambda: _speech(args, source), timings)
         frames = None
-        if args.keyframes or (args.keyframes_on_no_speech and speech is not None and not speech.ok):
-            frames = _frames(args, source)
-        return ReadResult(ok=any(item.ok for item in (post, speech, frames) if item is not None),
-                          resolve=post, transcript=speech, keyframes=frames,
-                          timings_ms={"total_ms": round((perf_counter() - started) * 1000)})
-    if args.command == "transcript":
-        return _speech(args, args.url_or_id)
-    if args.command == "keyframes":
-        return _frames(args, args.url_or_local_path)
+        if not blocked and (args.keyframes or (args.keyframes_on_no_speech and speech is not None and not speech.ok)):
+            frames = _call(args, "keyframes", lambda: _frames(args, source), timings)
+        timings.setdefault("transcript_ms", 0)
+        timings.setdefault("keyframes_ms", 0)
+        timings["total_ms"] = round((perf_counter() - started) * 1000)
+        return _read_result(args, post, speech, frames, timings)
+    source = args.url_or_id if args.command == "transcript" else args.url_or_local_path
+    func = {"transcript": _speech, "keyframes": _frames, "audio": _audio}[args.command]
+    return _call(args, args.command, lambda: func(args, source), timings)
+
+
+def _read_result(args, post, speech, frames, timings):
+    def status(item):
+        if item is None:
+            return "skipped"
+        return "ok" if item.ok else item.error.code if item.error else "failed"
+
+    items = [item for item in (post, speech, frames) if item is not None]
+    ok = any(item.ok for item in items)
+    transcript = bool(speech and speech.ok)
+    visual = bool(frames and frames.ok and (frames.frames or frames.ocr_text))
+    image = any(m.type == "image" for m in post.media_urls)
+    nonvideo = (post.ok and post.platform in {"x", "douyin"} and
+                not any(m.type in {"video", "audio"} for m in post.media_urls)
+                and "/video/" not in (post.canonical_url or ""))
+    content = transcript or visual or (nonvideo and bool(post.text_content.strip() or image))
+    kind = ("mixed" if transcript and visual else "transcript" if transcript else
+            "visual" if visual or (nonvideo and image) else "metadata_only" if post.ok else "unavailable")
+    stages = dict(resolve=status(post), subtitles="skipped", asr="skipped", keyframes=status(frames), ocr="skipped")
+    if speech:
+        if not args.no_subtitles:
+            stages["subtitles"] = speech.subtitle_status
+            if speech.source == "subtitles":
+                stages["subtitles"] = "ok"
+            elif speech.subtitle_status == "skipped" and not args.asr:
+                stages["subtitles"] = "no_public_subtitles" if status(speech) == "no_transcript" else status(speech)
+        if speech.asr_status != "skipped":
+            stages["asr"] = status(speech) if speech.asr_status == "attempted" else speech.asr_status
+        elif speech.source == "local_asr" or status(speech) == "asr_unavailable":
+            stages["asr"] = status(speech)
+        elif status(speech) == "timeout" and speech.subtitle_status == "skipped":
+            stages["asr" if args.no_subtitles and args.asr else "subtitles"] = "timeout"
+    if frames and args.ocr:
+        stages["ocr"] = "ok" if frames.ocr_text else frames.ocr_quality or "skipped"
+        if frames.error and frames.error.stage == "ocr":
+            stages["ocr"] = frames.error.code
+    return ReadResult(ok=ok, resolve=post, transcript=speech, keyframes=frames, content_read=content,
+                      partial_success=ok and (any(not item.ok for item in items) or stages["ocr"] == "unavailable"),
+                      content_status=kind, stages=stages, timings_ms=timings)
+
+
+def _audio(args, source):
     return extract_audio(
-        args.url_or_local_path,
+        source,
         start_sec=args.start,
         end_sec=args.end,
         analyze_sync=not args.no_sync,
         include_events=args.events,
         output_dir=args.out,
-        use_byo_cookie=args.byo_cookie,
+        use_byo_cookie=args.byo_cookie, settings=args.settings,
     )
 
 
@@ -125,8 +300,10 @@ def _speech(args, source):
         prefer_subtitles=not args.no_subtitles,
         languages=args.languages,
         allow_local_asr=args.asr,
+        **({"prefer_muxed": True} if args.command == "read" and args.asr and
+           (args.keyframes or args.keyframes_on_no_speech) else {}),
         **({"asr_model": args.asr_model} if args.asr_model is not None else {}),
-        use_byo_cookie=args.byo_cookie,
+        use_byo_cookie=args.byo_cookie, settings=args.settings,
     )
     if result.ok and not args.segments and result.segments:
         dropped = len(result.segments)
@@ -147,7 +324,7 @@ def _frames(args, source):
         contact_sheet=args.contact_sheet,
         **({"ocr": True, "ocr_languages": args.ocr_lang, "ocr_region": args.ocr_region} if args.ocr else {}),
         output_dir=args.out,
-        use_byo_cookie=args.byo_cookie,
+        use_byo_cookie=args.byo_cookie, settings=args.settings,
     )
 
 

@@ -2,15 +2,19 @@
 import hashlib
 import os
 import shutil
+import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 
-from .url_guard import MEDIA_LIMIT
+from ._deadline import budget, current, operation, progress, timeout_error
+from .config import Settings
+from .schemas import ResolveResult
+from .url_guard import MEDIA_LIMIT, UrlGuardError
 
 _lock = Lock()
 _root: TemporaryDirectory | None = None
@@ -67,8 +71,23 @@ def timed(func):
     @wraps(func)
     def run(*args, **kwargs):
         start = time.perf_counter()
-        result = func(*args, **kwargs)
+        if not current.get():
+            try:
+                kwargs["settings"] = kwargs.get("settings") or Settings.from_env()
+            except (ValueError, OSError):
+                return func(*args, **kwargs)
+        scope = nullcontext() if current.get() else budget(kwargs["settings"].total_timeout_sec)
+        with scope:
+            result = func(*args, **kwargs)
+            label = next(reversed(result.timings_ms), "resolve").removesuffix("_ms")
+            if current.get().expired() and not (result.error and result.error.code == "timeout"):
+                result.ok, result.error = False, timeout_error(label)
+            if result.error and result.error.code == "timeout" and not result.error.stage:
+                result.error.stage = label
         result.timings_ms["total_ms"] = round((time.perf_counter() - start) * 1000)
+        if isinstance(result, ResolveResult):
+            result.timings_ms["resolve_ms"] = result.timings_ms["total_ms"]
+            return result
         meta, actual = result.metadata_duration_sec, result.media_duration_sec
         if meta is not None and actual is not None and abs(meta - actual) >= 1:
             result.warnings.append(f"Metadata duration ({meta:.2f}s) differs from probed media duration ({actual:.2f}s).")
@@ -79,10 +98,18 @@ def timed(func):
 @contextmanager
 def stage(result, name):
     start = time.perf_counter()
+    label = name.removesuffix("_ms")
+    progress(f"{label} start")
     try:
-        yield
+        with operation(label):
+            yield
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        error = timeout_error(label)
+        raise UrlGuardError(error.code, error.message, error.hint, stage=label) from exc
     finally:
-        result.timings_ms[name] = result.timings_ms.get(name, 0) + round((time.perf_counter() - start) * 1000)
+        elapsed = round((time.perf_counter() - start) * 1000)
+        result.timings_ms[name] = result.timings_ms.get(name, 0) + elapsed
+        progress(f"{label} done {elapsed}ms")
 
 
 def _link(source: Path, target: Path):

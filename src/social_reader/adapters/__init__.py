@@ -2,7 +2,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .._media_cache import short_link
+from .._media_cache import short_link, timed
 from ..config import Settings
 from ..schemas import ErrorInfo, Platform, ResolveResult
 from ..url_guard import DOMAINS, Resolver, UrlGuardError, extract_url, matches_domain, resolve_redirects, validate_url
@@ -36,6 +36,7 @@ def routed_url(
     return url
 
 
+@timed
 def resolve_link(
     url_or_text: str, *, include_thread: bool = False, use_byo_cookie: bool = False, settings: Settings | None = None
 ) -> ResolveResult:

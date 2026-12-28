@@ -6,10 +6,11 @@ from urllib.parse import urljoin
 
 import httpx
 
+from .._deadline import remaining
 from ..config import Settings
 from ..cookies import cookie_header_for
 from ..schemas import ErrorInfo, Platform, TranscriptResult, TranscriptSegment
-from ..url_guard import REDIRECT_STATUSES, Resolver, UrlGuardError, classify_network_error, guarded_stream, validate_url
+from ..url_guard import REDIRECT_STATUSES, Resolver, UrlGuardError, classify_network_error, guarded_stream, retry_transient, validate_url
 from ._fields import items, number, record, text
 from ._ytdlp import BILIBILI_LIMIT_HINT
 
@@ -89,6 +90,7 @@ def _download(
                 raise ValueError("The subtitle response used an unexpected content encoding.")
             body = bytearray()
             for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                remaining()
                 if len(body) + len(chunk) > SUBTITLE_LIMIT:
                     raise ValueError("The subtitle exceeded 4 MB.")
                 body.extend(chunk)
@@ -134,24 +136,27 @@ def read_tracks(
             continue
         seen.add(id(track))
         try:
+            remaining()
             raw = track.get("data")
             if not isinstance(raw, (str, bytes)):
                 url = text(track.get("url"))
                 if not url:
                     continue
                 if downloader is None:
-                    raw = _download(url, settings, domains, headers, client, resolver,
-                                    result.platform if use_cookie else None,
-                                    proxy_url=settings.proxy_for(result.platform))
+                    raw = retry_transient(lambda: _download(
+                        url, settings, domains, headers, client, resolver, result.platform if use_cookie else None,
+                        proxy_url=settings.proxy_for(result.platform)))
                 else:
                     validate_url(url, domains=domains, resolver=resolver, allow_fake_ip=settings.allow_fake_ip)
-                    raw = downloader(url, settings.timeout_sec)
+                    raw = downloader(url, remaining(settings.timeout_sec))
             if len(raw if isinstance(raw, bytes) else raw.encode()) > SUBTITLE_LIMIT:
                 raise ValueError("The subtitle exceeded 4 MB.")
             if segments := transcript_segments(raw, track["ext"]):
                 return fill_transcript(result, language, segments)
         except UrlGuardError as exc:
-            error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+            error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
+            if exc.code in {"timeout", "ssrf_blocked"}:
+                break
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if status in {401, 403, 412, 429}:

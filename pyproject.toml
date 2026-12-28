@@ -1,6 +1,6 @@
 [project]
 name = "social-reader"
-version = "0.2.4"
+version = "0.2.5"
 description = "Read public social media posts, transcripts, keyframes, and audio A/V sync via MCP and CLI"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,6 +27,9 @@ dependencies = [
     "yt-dlp",
 ]
 
+[project.optional-dependencies]
+asr = ["faster-whisper>=1.1,<2", "numpy>=1.26"]
+
 [project.scripts]
 social-reader = "social_reader.cli:main"
 social-reader-mcp = "social_reader.server:main"
@@ -48,4 +51,4 @@ build-backend = "hatchling.build"
 packages = ["src/social_reader"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["assets/demo.gif", "promo_videos"]
+exclude = ["assets/demo.gif", "promo_videos", "pytest-of-*", ".pytest_cache"]

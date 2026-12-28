@@ -20,6 +20,7 @@ from social_reader.transcript import get_transcript
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(url_guard, "sleep", lambda _: None)
     for key in os.environ.copy():
         if key.upper() in {*CA_ENV, "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                            "DOUYIN_API_BASE_URL", "DOUYIN_API_TOKEN",
@@ -114,7 +115,7 @@ def test_x_proxy_and_redirect_handler(monkeypatch, enabled):
 @pytest.mark.parametrize(("cause", "code", "part"), [
     (socket.gaierror("DNS unavailable"), "dns_error", "DNS unavailable"),
     (ssl.SSLCertVerificationError("certificate invalid"), "tls_error", "certificate invalid"),
-    (TimeoutError("timeout via http://user:secret@proxy:8080"), "upstream_error", "timeout via http://***@proxy"),
+    (TimeoutError("timeout via http://user:secret@proxy:8080"), "timeout", "timeout via http://***@proxy"),
 ])
 def test_x_transport_diagnostics(cause, code, part):
     result = x.resolve_x("https://x.com/i/status/123", fetch_json=Mock(side_effect=URLError(cause)))
@@ -123,7 +124,7 @@ def test_x_transport_diagnostics(cause, code, part):
 
 
 def test_x_thread_error_keeps_root():
-    fetch = Mock(side_effect=[(200, {"tweet": {"text": "root"}}), TimeoutError(), TimeoutError()])
+    fetch = Mock(side_effect=[(200, {"tweet": {"text": "root"}}), *[TimeoutError()] * 6])
     result = x.resolve_x("https://x.com/i/status/123", include_thread=True, fetch_json=fetch)
     assert result.ok and result.text_content == "root" and result.warnings
 

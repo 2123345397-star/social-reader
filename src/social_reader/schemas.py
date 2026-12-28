@@ -15,6 +15,7 @@ ErrorCode = Literal[
     "upstream_error",
     "dns_error",
     "tls_error",
+    "timeout",
     "not_implemented_phase",
     "no_transcript",
     "asr_unavailable",
@@ -48,12 +49,14 @@ class MediaItem(BaseModel):
 
 
 class ErrorInfo(BaseModel):
+    stage: str | None = None
     code: ErrorCode
     message: str
     hint: str | None = None
 
 
 class ResolveResult(BaseModel):
+    timings_ms: dict[str, int] = Field(default_factory=dict)
     ok: bool = True
     platform: Platform
     id: str | None = None
@@ -84,6 +87,8 @@ class MediaResult(BaseModel):
 
 
 class TranscriptResult(MediaResult):
+    subtitle_status: str = Field(default="skipped", exclude=True)
+    asr_status: str = Field(default="skipped", exclude=True)
     ok: bool = True
     platform: KeyframePlatform
     id: str | None = None
@@ -109,6 +114,7 @@ class KeyframeItem(BaseModel):
 
 
 class KeyframeResult(MediaResult):
+    ocr_quality: Literal["high", "low", "none", "unavailable"] | None = None
     ok: bool = True
     platform: KeyframePlatform = "unknown"
     id: str | None = None
@@ -160,8 +166,25 @@ class AudioResult(MediaResult):
 
 
 class ReadResult(BaseModel):
+    content_read: bool = False
+    partial_success: bool = False
+    content_status: Literal["transcript", "visual", "mixed", "metadata_only", "unavailable"] = "unavailable"
+    stages: dict[str, str] = Field(default_factory=dict)
     ok: bool
     resolve: ResolveResult
     transcript: TranscriptResult | None
     keyframes: KeyframeResult | None
     timings_ms: dict[str, int]
+
+
+def output_payload(result, lean=False):
+    payload = result.model_dump(mode="json", exclude_none=lean)
+    if lean:
+        frames = payload.get("keyframes", payload)
+        if frames.get("contact_sheet_path"):
+            for frame in frames.get("frames", []):
+                for key in ("path", "width", "height", "size_bytes", "mime_type"):
+                    frame.pop(key, None)
+                if frames.get("ocr_text"):
+                    frame.pop("ocr_text", None)
+    return payload

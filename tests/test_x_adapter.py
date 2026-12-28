@@ -34,7 +34,7 @@ def tweet():
 def test_standard_tweet(tweet, url):
     def fetch(url, timeout):
         assert url == "https://api.fxtwitter.com/reader/status/123"
-        assert timeout == 15.0
+        assert timeout == 30.0
         return 200, {"code": 200, "tweet": tweet}
 
     result = resolve_x(url, settings=SETTINGS, fetch_json=fetch)
@@ -153,12 +153,14 @@ def test_error_mapping(status, payload, code):
     assert result.id == "123"
 
 
-def test_network_error_maps_to_upstream_error():
+def test_network_timeout_maps_to_timeout(monkeypatch):
+    monkeypatch.setattr("social_reader.url_guard.sleep", lambda _: None)
+
     def fetch(url, timeout):
         raise TimeoutError
 
     result = resolve_x("https://x.com/reader/status/123", settings=SETTINGS, fetch_json=fetch)
-    assert not result.ok and result.error.code == "upstream_error"
+    assert not result.ok and result.error.code == "timeout"
 
 
 def test_stdlib_request_sets_user_agent_and_disables_redirects(monkeypatch, tweet):

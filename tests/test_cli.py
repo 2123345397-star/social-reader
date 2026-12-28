@@ -14,7 +14,7 @@ from social_reader.schemas import (
 
 
 def test_cli_resolve_outputs_json_and_exit_code(monkeypatch, capsys):
-    def fake_resolve(url_or_text, *, include_thread, use_byo_cookie):
+    def fake_resolve(url_or_text, *, include_thread, use_byo_cookie, settings):
         assert url_or_text == "https://x.com/jack/status/20"
         assert include_thread is True and use_byo_cookie is False
         return ResolveResult(platform="x", id="20", text_content="hello")
@@ -27,7 +27,7 @@ def test_cli_resolve_outputs_json_and_exit_code(monkeypatch, capsys):
 
 
 def test_cli_transcript_flags_and_failure_exit_code(monkeypatch, capsys):
-    def fake_transcript(url_or_id, *, prefer_subtitles, languages, allow_local_asr, use_byo_cookie):
+    def fake_transcript(url_or_id, *, prefer_subtitles, languages, allow_local_asr, use_byo_cookie, settings):
         assert url_or_id == "yt:jNQXAC9IVRw"
         assert prefer_subtitles is False and languages == ["en", "zh"]
         assert allow_local_asr is True and use_byo_cookie is True
@@ -44,7 +44,7 @@ def test_cli_transcript_flags_and_failure_exit_code(monkeypatch, capsys):
 
 
 def test_cli_keyframes_contact_sheet_and_window(monkeypatch, capsys):
-    def fake_keyframes(src, *, count, max_width, start_sec, end_sec, contact_sheet, output_dir, use_byo_cookie):
+    def fake_keyframes(src, *, count, max_width, start_sec, end_sec, contact_sheet, output_dir, use_byo_cookie, settings):
         assert src == "demo.mp4" and count == 4 and max_width == 640
         assert start_sec == 10.0 and end_sec == 30.0 and contact_sheet is True
         assert output_dir == "out" and use_byo_cookie is False
@@ -61,7 +61,7 @@ def test_cli_keyframes_contact_sheet_and_window(monkeypatch, capsys):
 
 
 def test_cli_audio_flags(monkeypatch, capsys):
-    def fake_audio(src, *, start_sec, end_sec, analyze_sync, include_events, output_dir, use_byo_cookie):
+    def fake_audio(src, *, start_sec, end_sec, analyze_sync, include_events, output_dir, use_byo_cookie, settings):
         assert src == "demo.mp4" and start_sec == 2.0 and end_sec == 12.0
         assert analyze_sync is False and include_events is True and output_dir == "out" and use_byo_cookie is True
         return AudioResult(
