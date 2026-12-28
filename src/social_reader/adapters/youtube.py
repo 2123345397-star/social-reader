@@ -11,6 +11,7 @@ from youtube_transcript_api import FetchedTranscript, RequestBlocked, YouTubeTra
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from .._deadline import budget, remaining
+from .._media_cache import remember_lookup
 from ..config import Settings
 from ..cookies import with_cookie_access
 from ..schemas import ErrorInfo, ResolveResult, TranscriptResult, TranscriptSegment
@@ -62,6 +63,12 @@ def resolve_youtube(
         result.canonical_url = canonical_youtube(result.id)
         settings = settings or Settings.from_env()
         result = resolve_metadata(result, settings, ytdlp_extract, use_byo_cookie)
+        if result.ok and result.canonical_url:
+            cover = next((m.url for m in result.media_urls if m.type == "image"), None) or next(
+                (m.cover_url for m in result.media_urls if m.cover_url), None
+            )
+            if cover:
+                remember_lookup("cover", result.canonical_url, settings, "youtube", cover)
     except UrlGuardError as exc:
         result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
     except (DownloadError, ExtractorError, OSError, ValueError) as exc:

@@ -108,9 +108,12 @@ class BiliBiliIE(YtDlpBiliBiliIE):
             note="Extracting subtitle metadata", headers=self._HEADERS,
         )
         data = record(record(response).get("data"))
-        if (str(record(response).get("code")) in {"-352", "-412", "412"}
-                or record(response).get("v_voucher") or data.get("v_voucher")):
-            raise ExtractorError("Bilibili risk control.", expected=True)
+        code = str(record(response).get("code"))
+        voucher = bool(record(response).get("v_voucher") or data.get("v_voucher"))
+        if code in {"-352", "-412", "412"} or voucher:
+            tags = [*([] if code not in {"-352", "-412", "412"} else [f"code {code}" if code.startswith("-") else f"HTTP {code}"]),
+                    *(["v_voucher"] if voucher else [])]
+            raise ExtractorError(f"Bilibili risk control ({', '.join(tags)}).", expected=True)
         if str(record(response).get("code")) == "-404":
             raise ExtractorError("Bilibili confirmed missing video (-404).", expected=True)
         subtitles = record(data.get("subtitle"))
@@ -182,8 +185,11 @@ def _public_view_fallback(
         error = access_error(exc, "bilibili", settings)
         return failure(error) if error.code != "upstream_error" else None
     code = str(payload.get("code"))
-    if code in {"-412", "-352", "412"} or payload.get("v_voucher") or record(payload.get("data")).get("v_voucher"):
-        return failure(access_error(ValueError("Bilibili risk control"), "bilibili", settings))
+    voucher = bool(payload.get("v_voucher") or record(payload.get("data")).get("v_voucher"))
+    if code in {"-412", "-352", "412"} or voucher:
+        tags = [*([] if code not in {"-412", "-352", "412"} else [f"code {code}" if code.startswith("-") else f"HTTP {code}"]),
+                *(["v_voucher"] if voucher else [])]
+        return failure(access_error(ValueError(f"Bilibili risk control ({', '.join(tags)})"), "bilibili", settings))
     if code == "-404":
         return failure(ErrorInfo(code="not_found", message="Bilibili confirmed this video does not exist."))
     if code != "0":

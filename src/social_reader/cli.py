@@ -17,6 +17,7 @@ from . import __version__
 from .adapters import resolve_link
 from .audio import extract_audio
 from ._deadline import budget, operation, progress, remaining, timeout_error
+from ._media_cache import remember_lookup
 from .config import CA_ENV, Settings
 from .keyframes import _binary, extract_keyframes
 from .ocr import _installed
@@ -227,6 +228,12 @@ def _execute(args):
             args.url_or_text, include_thread=args.thread, use_byo_cookie=args.byo_cookie, settings=args.settings), timings)
         if args.command == "resolve":
             return post
+        if post.ok and post.platform == "youtube" and post.canonical_url:
+            cover = next((m.url for m in post.media_urls if m.type == "image"), None) or next(
+                (m.cover_url for m in post.media_urls if m.cover_url), None
+            )
+            if cover:
+                remember_lookup("cover", post.canonical_url, args.settings, "youtube", cover)
         source = post.canonical_url if post.ok and post.canonical_url else args.url_or_text
         blocked = post.error and post.error.code in {"ssrf_blocked", "tls_error", "auth_required", "rate_limited", "not_found"}
         speech = None if args.no_transcript or blocked else _call(args, "transcript", lambda: _speech(args, source), timings)

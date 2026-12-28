@@ -31,28 +31,54 @@ def _scope(settings, platform):
             settings.douyin_api_base_url, settings.douyin_api_token, env)
 
 
-def cached_lookup(kind, url, settings, platform, load, *, enabled=True):
-    """Public lookups only. Never share authenticated responses or mutable results."""
+def _lookup_key(kind, url, settings, platform):
+    return hashlib.sha256(repr((kind, url, _scope(settings, platform))).encode()).digest()
+
+
+def peek_lookup(kind, url, settings, platform):
     ttl = settings.media_cache_ttl_sec
-    if not ttl or not enabled:
-        return load()
-    key = hashlib.sha256(repr((kind, url, _scope(settings, platform))).encode()).digest()
+    if not ttl:
+        return None
+    key = _lookup_key(kind, url, settings, platform)
     with _lock:
         if key in _lookups:
             created, lifetime, value = _lookups[key]
             if time.monotonic() - created < min(ttl, lifetime):
                 return deepcopy(value)
             del _lookups[key]
+    return None
+
+
+def has_cached_lookup(kind, url, settings, platform) -> bool:
+    return peek_lookup(kind, url, settings, platform) is not None
+
+
+def remember_lookup(kind, url, settings, platform, value):
+    ttl = settings.media_cache_ttl_sec
+    if not ttl or value is None:
+        return
+    key = _lookup_key(kind, url, settings, platform)
+    with _lock:
+        if len(_lookups) >= 64:
+            del _lookups[next(iter(_lookups))]
+        _lookups[key] = time.monotonic(), ttl, deepcopy(value)
+
+
+def cached_lookup(kind, url, settings, platform, load, *, enabled=True):
+    """Public lookups only. Never share authenticated responses or mutable results."""
+    ttl = settings.media_cache_ttl_sec
+    if not ttl or not enabled:
+        return load()
+    cached = peek_lookup(kind, url, settings, platform)
+    if cached is not None:
+        return cached
     value = load()
     if isinstance(value, tuple):
         if value[0] != 200 or not value[1]:
             return value
     elif not isinstance(value, str) and not value.ok:
         return value
-    with _lock:
-        if len(_lookups) >= 64:
-            del _lookups[next(iter(_lookups))]
-        _lookups[key] = time.monotonic(), ttl, deepcopy(value)
+    remember_lookup(kind, url, settings, platform, value)
     return value
 
 
@@ -96,10 +122,11 @@ def timed(func):
 
 
 @contextmanager
-def stage(result, name):
+def stage(result, name, *, emit_progress: bool = True):
     start = time.perf_counter()
     label = name.removesuffix("_ms")
-    progress(f"{label} start")
+    if emit_progress:
+        progress(f"{label} start")
     try:
         with operation(label):
             yield
@@ -109,7 +136,8 @@ def stage(result, name):
     finally:
         elapsed = round((time.perf_counter() - start) * 1000)
         result.timings_ms[name] = result.timings_ms.get(name, 0) + elapsed
-        progress(f"{label} done {elapsed}ms")
+        if emit_progress:
+            progress(f"{label} done {elapsed}ms")
 
 
 def _link(source: Path, target: Path):

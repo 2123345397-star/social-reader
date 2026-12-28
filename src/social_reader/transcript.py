@@ -18,7 +18,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from ._deadline import progress
-from ._media_cache import short_link, stage, timed
+from ._media_cache import has_cached_lookup, short_link, stage, timed
 from .adapters import detect_platform, routed_url
 from .adapters._fields import number, text
 from .adapters._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, fill_transcript, read_tracks
@@ -82,8 +82,24 @@ def _target(
     raise UrlGuardError("invalid_input", ID_HINT)
 
 
+def _needs_redirect_network(raw: str, settings: Settings, http_client, resolver, use_byo_cookie: bool) -> bool:
+    candidate = _id_url(raw)
+    match = URL_PATTERN.search(candidate)
+    if not match:
+        return False
+    url = match.group(0).rstrip(".,;:!?)]}")
+    host = (urlsplit(url).hostname or "").removesuffix(".").lower()
+    platform = {"t.co": "x", "b23.tv": "bilibili", "v.douyin.com": "douyin"}.get(host)
+    if not platform:
+        return False
+    if http_client is None and resolver is None and not use_byo_cookie:
+        return not has_cached_lookup("redirect", url, settings, platform)
+    return True
+
+
 def _route(raw, result, settings, http_client, resolver, use_byo_cookie):
-    with stage(result, "resolve_ms"):
+    emit = _needs_redirect_network(raw, settings, http_client, resolver, use_byo_cookie)
+    with stage(result, "resolve_ms", emit_progress=emit):
         url = routed_url(_id_url(raw), settings=settings, http_client=http_client, resolver=resolver,
                          use_byo_cookie=use_byo_cookie)
         result.platform = detect_platform(url)
@@ -375,6 +391,7 @@ def get_transcript(
                 subtitle_downloader=subtitle_downloader, http_client=http_client, resolver=resolver,
             )
         elif platform == "x":
+            fx_result = None
             if not use_byo_cookie and (ytdlp_extract is None or x_fetch_json is not None):
                 fx_result = fetch_x_subtitles(
                     canonical_url, languages=languages, settings=settings, fetch_json=x_fetch_json, timing_result=result,
@@ -383,28 +400,31 @@ def get_transcript(
                 if fx_result is not None and (fx_result.ok or (fx_result.error and fx_result.error.code == "ssrf_blocked")):
                     record_timings(fx_result)
                     return fx_result
-                if fx_result and fx_result.error:
+            if fx_result is not None and fx_result.error and fx_result.error.code == "no_transcript" and ytdlp_extract is None:
+                target = fx_result
+            else:
+                if fx_result and fx_result.error and fx_result.error.code != "no_transcript":
                     result.warnings.extend(filter(None, [fx_result.error.message, fx_result.error.hint]))
 
-            def x_tracks(cookie: Path | None) -> TranscriptResult:
-                try:
-                    info = (ytdlp_extract or extract_info)(canonical_url, options(settings, platform, cookie) | {
-                        "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
-                    })
-                    return read_tracks(
-                        result, info, DEFAULT_LANGUAGES if languages is None else languages,
-                        settings=settings, domains=("x.com", "twitter.com", "twimg.com"),
-                        headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
-                        downloader=subtitle_downloader, use_cookie=cookie is not None,
-                    )
-                except UrlGuardError as exc:
-                    result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
-                    return result
-                except (DownloadError, ExtractorError, OSError, ValueError) as exc:
-                    result.error = access_error(exc, platform, settings)
-                    return result
+                def x_tracks(cookie: Path | None) -> TranscriptResult:
+                    try:
+                        info = (ytdlp_extract or extract_info)(canonical_url, options(settings, platform, cookie) | {
+                            "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
+                        })
+                        return read_tracks(
+                            result, info, DEFAULT_LANGUAGES if languages is None else languages,
+                            settings=settings, domains=("x.com", "twitter.com", "twimg.com"),
+                            headers={"User-Agent": settings.user_agent}, client=http_client, resolver=resolver,
+                            downloader=subtitle_downloader, use_cookie=cookie is not None,
+                        )
+                    except UrlGuardError as exc:
+                        result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
+                        return result
+                    except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+                        result.error = access_error(exc, platform, settings)
+                        return result
 
-            target = with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
+                target = with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
         else:
             result.warnings.append("The Douyin adapter does not expose public subtitle tracks.")
             target = result

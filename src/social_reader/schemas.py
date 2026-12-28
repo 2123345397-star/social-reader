@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 Platform = Literal["douyin", "x", "bilibili", "youtube", "unknown"]
 KeyframePlatform = Platform | Literal["local"]
@@ -62,6 +62,7 @@ class ResolveResult(BaseModel):
     id: str | None = None
     canonical_url: str | None = None
     title: str | None = None
+    display_title: str | None = None
     author: Author | None = None
     published_at: str | None = None
     text_content: str = ""
@@ -71,6 +72,17 @@ class ResolveResult(BaseModel):
     auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
     warnings: list[str] = Field(default_factory=list)
     error: ErrorInfo | None = None
+
+    @model_validator(mode="after")
+    def _fill_display_title(self) -> "ResolveResult":
+        if self.display_title is None:
+            if self.title:
+                self.display_title = self.title
+            elif self.text_content:
+                first_line = next((line.strip() for line in self.text_content.splitlines() if line.strip()), "")
+                if first_line:
+                    self.display_title = first_line if len(first_line) <= 120 else first_line[:117].rstrip() + "..."
+        return self
 
 
 class TranscriptSegment(BaseModel):

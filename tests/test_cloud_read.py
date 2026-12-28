@@ -387,3 +387,73 @@ def test_backend_failure_json(tmp_path, monkeypatch, capsys, stage):
     out, err = capsys.readouterr()
     assert len(out.splitlines()) == 1 and "secret" not in out + err
     assert stage in json.loads(out)["error"]["message"]
+
+
+@pytest.mark.parametrize(("code", "expected_token"), [
+    (-352, "code -352"),
+    (-412, "code -412"),
+    ("voucher", "v_voucher"),
+])
+def test_bilibili_preserves_raw_risk_control_codes(code, expected_token, monkeypatch):
+    monkeypatch.setattr(url_guard, "sleep", lambda _: None)
+
+    def respond(request):
+        return httpx.Response(200, json={"code": 0 if code == "voucher" else code,
+                                         "data": {"v_voucher": "challenge" if code == "voucher" else None}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = bilibili.resolve_bilibili(
+            "https://www.bilibili.com/video/av1", http_client=client,
+            resolver=lambda _: ["8.8.8.8"],
+            ytdlp_extract=Mock(side_effect=DownloadError("HTTP Error 412: Precondition Failed")),
+        )
+    assert result.error.code == "rate_limited" and expected_token in result.error.message
+
+    http_412 = _ytdlp.access_error(DownloadError("HTTP Error 412: Precondition Failed"), "bilibili")
+    assert http_412.code == "rate_limited" and "HTTP 412" in http_412.message
+    http_429 = _ytdlp.access_error(DownloadError("HTTP Error 429: Too Many Requests"), "youtube")
+    assert http_429.code == "rate_limited" and "HTTP 429" in http_429.message
+
+
+def test_x_display_title_fallback_and_captionless_fast_path(monkeypatch, capsys):
+    payload = {
+        "code": 200,
+        "tweet": {
+            "id": "20",
+            "text": "Native X video caption line\nSecond line",
+            "author": {"name": "Creator", "screen_name": "creator"},
+            "media": {"videos": [{"url": URL, "duration": 30.0}]},
+        },
+    }
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(x, "_fetch_json", Mock(return_value=(200, payload)))
+    monkeypatch.setattr(transcript, "extract_info", lambda *a, **kw: pytest.fail("yt-dlp should not run on captionless X video"))
+
+    assert cli.main(["read", "https://x.com/i/status/20", "--progress"]) == 0
+    out, err = capsys.readouterr()
+    data = json.loads(out)
+    assert data["resolve"]["title"] is None
+    assert data["resolve"]["display_title"] == "Native X video caption line"
+    assert data["stages"]["subtitles"] == "no_public_subtitles"
+    assert err.count("resolve start") == 1
+
+
+def test_youtube_keyframe_failure_preserves_http_status_and_cover_hint(monkeypatch, capsys):
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    cover_url = "https://img.example/image"
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(
+        platform="youtube", id="Rww7zst5XhA", canonical_url="https://www.youtube.com/watch?v=Rww7zst5XhA",
+        title="Demo", media_urls=[{"type": "image", "url": cover_url}],
+    ))
+    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name)
+    monkeypatch.setattr(keyframes, "_download_video", Mock(
+        side_effect=DownloadError("HTTP Error 403: Forbidden (nsig signature expired)")
+    ))
+
+    assert cli.main(["read", URL, "--no-transcript", "--keyframes"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    kf = data["keyframes"]
+    assert not kf["ok"] and kf["error"]["code"] == "auth_required"
+    assert "HTTP 403" in kf["error"]["message"] and "signature/token" in kf["error"]["message"]
+    assert cover_url in kf["error"]["hint"]
+    assert any(cover_url in w for w in kf["warnings"])

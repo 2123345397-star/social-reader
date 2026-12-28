@@ -57,6 +57,34 @@ def extract_info(url: str, options: dict[str, Any]) -> dict[str, Any]:
         return record(ydl.extract_info(url, download=False))
 
 
+def _rate_limit_details(statuses: set[int], reason: str, platform: Platform) -> list[str]:
+    details: list[str] = []
+    if platform == "bilibili":
+        if 412 in statuses or "precondition failed" in reason:
+            details.append("HTTP 412")
+        if -412 in statuses or re.search(r"(?<!\w)-412\b", reason):
+            details.append("code -412")
+        if -352 in statuses or re.search(r"(?<!\w)-352\b|\(352\)", reason):
+            details.append("code -352")
+        if "v_voucher" in reason:
+            details.append("v_voucher")
+    if 429 in statuses or "too many requests" in reason:
+        details.append("HTTP 429")
+    return details
+
+
+def _auth_details(statuses: set[int], reason: str) -> list[str]:
+    details: list[str] = []
+    for status in (401, 403):
+        if status in statuses:
+            details.append(f"HTTP {status}")
+    if any(term in reason for term in ("signature", "nsig", "expired", "expire", "po token", "po_token", "sabr")):
+        details.append("signature/token expired or blocked")
+    elif any(term in reason for term in ("not a bot", "bot detection", "sign in", "sign-in")):
+        details.append("bot/sign-in check")
+    return details
+
+
 def access_error(exc: Exception, platform: Platform, settings: Settings | None = None) -> ErrorInfo:
     label = {"youtube": "YouTube", "bilibili": "Bilibili", "x": "X", "douyin": "Douyin"}.get(
         platform, "The platform",
@@ -74,16 +102,20 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
         statuses & {412, -412, -352} or re.search(r"precondition failed|(?<!\w)-(?:352|412)\b|\(352\)|风控|v_voucher|risk control", reason)
     )
     if risk_control or 429 in statuses or "too many requests" in reason or "rate limit" in reason:
-        return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests.",
+        details = _rate_limit_details(statuses, reason, platform)
+        suffix = f" ({', '.join(details)})" if details else ""
+        return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests{suffix}.",
                          hint=BILIBILI_LIMIT_HINT if platform == "bilibili" else None)
     if failure.code in {"dns_error", "tls_error", "timeout"}:
         return failure
     if statuses & {401, 403} or any(term in reason for term in (
         "sign in", "sign-in", "login", "log in", "private", "blocked", "cookies", "members-only", "not a bot", "bot detection",
     )):
+        details = _auth_details(statuses, reason)
+        suffix = f" ({', '.join(details)})" if details else ""
         message = (
-            f"{label} requires sign-in to access subtitles for this video."
-            if "subtitle" in reason else f"{label} denied public access to this video."
+            f"{label} requires sign-in to access subtitles for this video{suffix}."
+            if "subtitle" in reason else f"{label} denied public access to this video{suffix}."
         )
         return ErrorInfo(
             code="auth_required", message=message,

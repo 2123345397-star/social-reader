@@ -2,6 +2,17 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.6] - 2026-12-28
+
+### Fixed
+- **Preserve raw upstream error & risk-control codes (`adapters/_ytdlp.py`, `adapters/bilibili.py`)**: Exposed the matched HTTP status or Bilibili business code (`HTTP 412`, `code -412`, `code -352`, `v_voucher`, `HTTP 429`) in `rate_limited` messages instead of collapsing them into a generic rate-limit string, making datacenter IP risk-control distinguishable from real throttling.
+- **Deduplicate `--progress` resolve logs & skip redundant X subtitle fallback (`_media_cache.py`, `adapters/x.py`, `transcript.py`, `keyframes.py`)**: Silenced `resolve start`/`done 0ms` progress noise for canonical URLs and warm lookup-cache hits, and returned `no_transcript` immediately when FxEmbed already resolved a public X video with no captions (avoiding a ~3s unauthenticated `yt-dlp` roundtrip).
+- **YouTube keyframe failure diagnostics & cover fallback (`adapters/_ytdlp.py`, `adapters/youtube.py`, `keyframes.py`, `cli.py`)**: Preserved specific download HTTP status codes (`HTTP 401`/`403`/`429`) and signature/token-expiry vs bot-check details in `ErrorInfo.message`, and surfaced the available resolved cover thumbnail (or `hqdefault.jpg` fallback) in `warnings` and `error.hint` when keyframe download fails.
+
+### Added
+- **`ResolveResult.display_title` fallback (`schemas.py`)**: Populated `display_title` automatically from `title` or the first non-empty line of `text_content` (truncated to 120 chars) so native X video/text posts with `title: null` always expose a clean display title for downstream callers.
+- **`mcp>=1.2.0,<3` compatibility & no-`python3-venv` install docs (`pyproject.toml`, `server.py`, `docs/cloud-agents.md`, `README.md`)**: Added dual support for `mcp` 1.x (`FastMCP`) and `mcp` 2.x (`MCPServer`), relaxed `mcp` dependency to `<3` to avoid conflicts with preinstalled `mcp 2.4.0`, and documented isolated user-space installation on minimal VMs lacking `python3-venv`.
+
 ## [0.2.5] - 2026-12-28
 
 ### Fixed

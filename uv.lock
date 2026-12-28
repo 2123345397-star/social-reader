@@ -1618,7 +1618,7 @@ wheels = [
 
 [[package]]
 name = "social-reader"
-version = "0.2.5"
+version = "0.2.6"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -1645,7 +1645,7 @@ dev = [
 requires-dist = [
     { name = "faster-whisper", marker = "extra == 'asr'", specifier = ">=1.1,<2" },
     { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "mcp", specifier = ">=1.2.0,<2" },
+    { name = "mcp", specifier = ">=1.2.0,<3" },
     { name = "numpy", marker = "extra == 'asr'", specifier = ">=1.26" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "socksio", specifier = ">=1,<2" },

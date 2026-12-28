@@ -25,7 +25,7 @@ from social_reader.server import mcp, resolve_link
 from social_reader.url_guard import UrlGuardError
 
 SCHEMA_KEYS = {
-    "ok", "platform", "id", "canonical_url", "title", "author", "published_at", "text_content",
+    "ok", "platform", "id", "canonical_url", "title", "display_title", "author", "published_at", "text_content",
     "tags", "public_metrics", "timings_ms", "media_urls", "auth_mode_used", "warnings", "error",
 }
 

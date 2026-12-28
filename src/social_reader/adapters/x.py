@@ -11,7 +11,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 
 import httpx
 
-from .._media_cache import cached_lookup, stage
+from .._media_cache import cached_lookup, has_cached_lookup, stage
 from .._deadline import remaining
 from ..config import Settings
 from ..cookies import cookie_hint
@@ -230,9 +230,13 @@ def _thread_entries(payload: dict, tweet_id: str) -> tuple[str, list[dict]]:
     return "\n\n".join(context), posts
 
 
-def _public_post(path, settings, enabled=True):
+def _post_cache_key(path: str, tweet_id: str | None = None) -> str:
+    return f"{API}/status/{tweet_id}" if tweet_id else f"{API}{path}"
+
+
+def _public_post(path, settings, enabled=True, *, tweet_id: str | None = None):
     url = f"{API}{path}"
-    return cached_lookup("post", url, settings, "x", lambda: _fetch_json(
+    return cached_lookup("post", _post_cache_key(path, tweet_id), settings, "x", lambda: _fetch_json(
         url, settings.timeout_sec, settings.user_agent, trust_env_proxy=settings.trust_env_proxy,
         use_system_certs=settings.use_system_certs, proxy_url=settings.proxy_for("x"),
     ), enabled=enabled)
@@ -265,10 +269,10 @@ def resolve_x(
         return ResolveResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
                              error=ErrorInfo(code="auth_required", message=message, hint=cookie_hint("x")))
 
-    def fetch(path: str) -> tuple[int, dict]:
+    def fetch(path: str, *, key_id: str | None = None) -> tuple[int, dict]:
         try:
             if fetch_json is None:
-                status, payload = _public_post(path, settings, cache_enabled)
+                status, payload = _public_post(path, settings, cache_enabled, tweet_id=key_id)
             else:
                 status, payload = retry_transient(lambda: fetch_json(f"{API}{path}", remaining(settings.timeout_sec)))
         except HTTPError as exc:
@@ -282,7 +286,7 @@ def resolve_x(
         return (integer(payload.get("code")) or status if status == 200 else status), payload
 
     try:
-        status, payload = fetch(f"/{handle}/status/{tweet_id}" if handle else f"/status/{tweet_id}")
+        status, payload = fetch(f"/{handle}/status/{tweet_id}" if handle else f"/status/{tweet_id}", key_id=tweet_id)
     except UrlGuardError as exc:
         return ResolveResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
                              error=ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint))
@@ -391,10 +395,12 @@ def fetch_x_subtitles(
     settings = settings or Settings.from_env()
     canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
     path = f"/{handle}/status/{tweet_id}" if handle else f"/status/{tweet_id}"
+    cache_enabled = fetch_json is None and http_client is None and resolver is None
+    cached = cache_enabled and has_cached_lookup("post", _post_cache_key(path, tweet_id), settings, "x")
     try:
-        with stage(timing_result, "resolve_ms") if timing_result is not None else nullcontext():
+        with stage(timing_result, "resolve_ms", emit_progress=not cached) if timing_result is not None else nullcontext():
             if fetch_json is None:
-                status, payload = _public_post(path, settings, http_client is None and resolver is None)
+                status, payload = _public_post(path, settings, http_client is None and resolver is None, tweet_id=tweet_id)
             else:
                 status, payload = retry_transient(lambda: fetch_json(f"{API}{path}", remaining(settings.timeout_sec)))
     except UrlGuardError as exc:
@@ -426,7 +432,10 @@ def fetch_x_subtitles(
                 if cap_url := http_url(cap.get("url")):
                     target_bucket.setdefault(lang, []).append({"ext": fmt, "url": cap_url})
     if not manual and not auto:
-        return None
+        return TranscriptResult(
+            ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
+            error=ErrorInfo(code="no_transcript", message="No public captions were found in FxEmbed metadata."),
+        )
 
     result = TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url)
     return read_tracks(

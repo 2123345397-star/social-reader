@@ -14,12 +14,12 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from ._deadline import downloaded, remaining
-from ._media_cache import cached_media, stage as measure, timed
+from ._media_cache import cached_media, has_cached_lookup, peek_lookup, stage as measure, timed
 from .adapters._fields import number
 from .adapters._ytdlp import access_error, options
 from .adapters.bilibili import retry_bv
 from .adapters.douyin import download_douyin_video, resolve_douyin
-from .adapters.x import download_x_video, resolve_x
+from .adapters.x import API as X_API, STATUS_PATH as X_STATUS_PATH, download_x_video, resolve_x
 from .config import Settings
 from .cookies import with_cookie_access
 from .ocr import read_frames
@@ -99,7 +99,12 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                     error = access_error(exc, platform, settings)
                     if (platform == "x" and downloader is None and cookie is None
                             and error.code not in {"tls_error", "rate_limited"}):
-                        with measure(result, "resolve_ms"):
+                        cache_on = client is None and resolver is None and x_fetch_json is None
+                        x_cached = False
+                        if cache_on and (m := X_STATUS_PATH.fullmatch(url.split("x.com", 1)[-1] if "x.com" in url else "")):
+                            tid = m.group("id")
+                            x_cached = has_cached_lookup("post", f"{X_API}/status/{tid}", settings, "x")
+                        with measure(result, "resolve_ms", emit_progress=not x_cached):
                             post = resolve_x(url, settings=settings, fetch_json=x_fetch_json,
                                              cache_enabled=client is None and resolver is None)
                         if post.ok and any(m.type == "video" for m in post.media_urls):
@@ -112,7 +117,23 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                                 and x_fetch_json is None)
             return process(path) if path else result
 
-    return with_cookie_access(platform, settings, use_cookie, result, attempt)
+    final = with_cookie_access(platform, settings, use_cookie, result, attempt)
+    if (not final.ok and platform == "youtube" and final.error
+            and final.error.code in {"auth_required", "rate_limited", "upstream_error"}):
+        cover = (peek_lookup("cover", url, settings, "youtube") if url else None) or (
+            f"https://i.ytimg.com/vi/{final.id}/hqdefault.jpg" if final.id else None
+        )
+        if cover:
+            prefix = "Keyframe" if kind == "frames" else "Media"
+            warn = f"{prefix} download failed; cover thumbnail is still available: {cover}"
+            if warn not in final.warnings:
+                final.warnings.append(warn)
+            hint_suffix = f"Cover thumbnail available: {cover}"
+            if not final.error.hint:
+                final.error.hint = hint_suffix
+            elif cover not in final.error.hint:
+                final.error.hint = f"{final.error.hint} {hint_suffix}"
+    return final
 
 
 def _binary(name: str, configured: str | None) -> str | None:
