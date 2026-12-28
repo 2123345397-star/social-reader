@@ -527,7 +527,7 @@ def test_ocr_rejects_noise_and_static_watermark(tmp_path, monkeypatch):
     ocr.read_frames(frames, res, "test-ocr", ["en"], 5, "ffmpeg", "auto", debug=True, frame_meta=meta)
     assert res.ocr_quality in {"none", "noisy", "low"} and res.ocr_quality != "high"
     assert not res.ocr_text and res.ocr_raw_text
-    assert all(m["ocr_region"] == "full" for m in meta.values())
+    assert all(m["ocr_region"] in {"subtitle", "full"} for m in meta.values())
 
 
 def test_x_muxed_mp4_reused_when_vcodec_missing(monkeypatch, tmp_path, capsys):

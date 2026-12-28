@@ -205,14 +205,17 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
         path = downloaded
     if not path:
         return path
-    size = path.stat().st_size
-    result.media_cache_hit = False
-    result.cache_kind = kind
-    result.download_count = (result.download_count or 0) + 1
-    result.downloaded_bytes = (result.downloaded_bytes or 0) + size
-    result.media_stream_kind = _stream_label(kind)
-    progress(f"download done {size} bytes")
-    if not ttl or result.auth_mode_used != initial_auth:
+    if isinstance(path, Path) and path.is_file():
+        size = path.stat().st_size
+        result.media_cache_hit = False
+        result.cache_kind = kind
+        result.download_count = (result.download_count or 0) + 1
+        result.downloaded_bytes = (result.downloaded_bytes or 0) + size
+        result.media_stream_kind = _stream_label(kind)
+        progress(f"download done {size} bytes")
+    else:
+        size = 0
+    if not ttl or result.auth_mode_used != initial_auth or not isinstance(path, Path):
         return path
     if not 0 < size <= MEDIA_LIMIT:
         raise OSError("Downloaded media exceeds the cache limit.")

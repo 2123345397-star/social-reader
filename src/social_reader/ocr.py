@@ -133,7 +133,9 @@ def _is_static_watermark(line: str) -> bool:
     if _HANDLE_OR_TAG.fullmatch(stripped):
         return True
     tokens = stripped.split()
-    return len(tokens) == 1 and len(stripped) <= 16
+    return len(tokens) == 1 and (
+        any(ch in stripped for ch in "@#_/:|") or (stripped.isupper() and 2 <= len(stripped) <= 12)
+    )
 
 
 def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, *,
@@ -288,7 +290,7 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
         overall_conf = sum(all_confs) / len(all_confs) if all_confs else 0.0
         mean_noise = total_noise / len(per_frame) if per_frame else 0.0
         if not readable:
-            result.ocr_quality = "noisy" if noisy_frames else "none"
+            result.ocr_quality = "none"
         elif readable * 2 >= len(frames) and total_chars >= 6 and overall_conf >= 75.0 and mean_noise < 0.5:
             result.ocr_quality = "high"
         elif overall_conf >= 68.0 and total_chars >= 4 and mean_noise < 0.65:
@@ -297,7 +299,7 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
             result.ocr_quality = "noisy"
         else:
             result.ocr_quality = "low"
-        if result.ocr_quality in {"noisy", "low"}:
+        if result.ocr_quality in {"noisy", "low"} or (not readable and noisy_frames):
             result.warnings.append(
                 f"OCR quality is {result.ocr_quality}; inspect the contact sheet directly instead of relying solely on OCR text."
             )

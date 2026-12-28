@@ -38,15 +38,15 @@ INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist",
                  "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg,asf,h264,hevc,m4v,mjpeg"]
 
 
-def _probe_stream_kind(path: Path, settings: Settings | None = None) -> str | None:
-    ffprobe = _binary("ffprobe", settings.ffprobe_path if settings else None)
+def _probe_stream_kind(path: Path) -> str | None:
+    ffprobe = _binary("ffprobe", None)
     if not ffprobe:
         return None
     try:
         completed = _run(
             [ffprobe, "-v", "error", *INPUT_OPTIONS, "-show_entries", "stream=codec_type",
              "-of", "csv=p=0", "-i", str(path.resolve())],
-            min(10.0, settings.timeout_sec if settings else 10.0),
+            10.0,
         )
         types = {line.strip().lower() for line in completed.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()}
         if "video" in types and "audio" in types:
@@ -60,20 +60,20 @@ def _probe_stream_kind(path: Path, settings: Settings | None = None) -> str | No
     return None
 
 
-def _download_video(url: str, directory: Path, opts: dict, result, factory=YoutubeDL, settings: Settings | None = None):
+def _download_video(url: str, directory: Path, opts: dict, result, factory=None):
     def check_size(progress: dict) -> None:
         downloaded(progress.get("downloaded_bytes") or 0)
         if (progress.get("downloaded_bytes") or 0) > MEDIA_LIMIT:
             raise DownloadError("The video exceeds the size limit.")
 
-    with factory(opts | {"progress_hooks": [check_size], "outtmpl": str(directory / "video.%(ext)s")}) as ydl:
+    with (factory or YoutubeDL)(opts | {"progress_hooks": [check_size], "outtmpl": str(directory / "video.%(ext)s")}) as ydl:
         info = ydl.extract_info(url, download=True)
         if info:
             path = Path(ydl.prepare_filename(info))
             if path.resolve().parent == directory.resolve() and path.is_file() and 0 < path.stat().st_size <= MEDIA_LIMIT:
                 if (duration := number(info.get("duration"))) is not None:
                     result.metadata_duration_sec = duration
-                probed = _probe_stream_kind(path, settings)
+                probed = _probe_stream_kind(path)
                 if probed:
                     kind = probed
                 else:
@@ -118,7 +118,7 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                         return downloader(url, tmp, opts) if downloader else asr_download(url, tmp, opts, result)
                     fmt = {"video": MUXED_FORMAT, "frames": VIDEO_FORMAT, "audio": "bestaudio/best"}[kind]
                     opts.update(format=fmt, skip_download=False, max_filesize=MEDIA_LIMIT, fixup="never")
-                    return downloader(url, tmp, opts) if downloader else _download_video(url, tmp, opts, result, settings=settings)
+                    return downloader(url, tmp, opts) if downloader else _download_video(url, tmp, opts, result)
 
                 try:
                     return retry_bv(url, fetch) if platform == "bilibili" else fetch(url)
