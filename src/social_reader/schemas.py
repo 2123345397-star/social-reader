@@ -263,6 +263,8 @@ class SearchHit(BaseModel):
     source: str
     applied_query: str | None = None
     relevance: Literal["high", "medium", "low", "unverified"] = "unverified"
+    pre_resolve_relevance: Literal["high", "medium", "low", "unverified"] | None = None
+    post_resolve_relevance: Literal["high", "medium", "low", "unverified"] | None = None
     relevance_reason: str | None = None
     media_type: Literal["video", "image", "text", "unverified"] = "unverified"
     media_verified: bool = False
@@ -282,6 +284,8 @@ class SearchResult(BaseModel):
     applied_queries: list[str] = Field(default_factory=list)
     media_type_filter: SearchMediaType = "any"
     provider_used: str | None = None
+    providers_used: list[str] = Field(default_factory=list)
+    discovery_provider: str | None = None
     provider_attempts: list[ProviderAttempt] = Field(default_factory=list)
     expanded_queries: list[str] = Field(default_factory=list)
     hits: list[SearchHit] = Field(default_factory=list)

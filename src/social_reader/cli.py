@@ -237,7 +237,7 @@ def _doctor(settings):
     return dict(ok=True, version=__version__, python=sys.version.split()[0], **tools, asr=packages, network=network, search=search_info)
 
 
-def _call(args, name, func, timings):
+def _call(args, name, func, timings, *, context=None):
     started = perf_counter()
     progress(f"{name} start")
 
@@ -272,7 +272,9 @@ def _call(args, name, func, timings):
         else:
             error = classify_network_error(exc, label=name)
             if error.code == "upstream_error":
-                error = ErrorInfo(code="upstream_error", message=f"Could not complete {name}.")
+                error = ErrorInfo(stage=name, code="upstream_error", message=f"Could not complete {name} ({type(exc).__name__}).")
+            elif not error.stage:
+                error.stage = name
         if name == "search":
             result = SearchResult(
                 ok=False,
@@ -283,7 +285,15 @@ def _call(args, name, func, timings):
         else:
             model = {"resolve": ResolveResult, "transcript": TranscriptResult,
                      "keyframes": KeyframeResult, "audio": AudioResult}[name]
-            result = model(ok=False, platform="unknown", error=error)
+            if context is not None:
+                ctx_fields = {
+                    "platform": getattr(context, "platform", "unknown") or "unknown",
+                    "id": getattr(context, "id", None),
+                    "canonical_url": getattr(context, "canonical_url", None),
+                }
+            else:
+                ctx_fields = {"platform": "unknown"}
+            result = model(ok=False, error=error, **ctx_fields)
     elapsed = round((perf_counter() - started) * 1000)
     timings[name + "_ms"] = elapsed
     code = "ok"
@@ -318,11 +328,12 @@ def _execute(args):
                 remember_lookup("cover", post.canonical_url, args.settings, "youtube", cover)
         source = post.canonical_url if post.ok and post.canonical_url else args.url_or_text
         blocked = post.error and post.error.code in {"ssrf_blocked", "tls_error", "auth_required", "rate_limited", "not_found"}
-        speech = None if args.no_transcript or blocked else _call(args, "transcript", lambda: _speech(args, source), timings)
+        x_non_av = bool(post.ok and post.platform == "x" and not any(m.type in {"video", "audio"} for m in post.media_urls))
+        speech = None if args.no_transcript or blocked or x_non_av else _call(args, "transcript", lambda: _speech(args, source), timings, context=post if post.ok else None)
         frames = None
         want_keyframes = bool(args.keyframes or args.ocr or (args.keyframes_on_no_speech and speech is not None and not speech.ok))
-        if not blocked and want_keyframes:
-            frames = _call(args, "keyframes", lambda: _frames(args, source), timings)
+        if not blocked and not x_non_av and want_keyframes:
+            frames = _call(args, "keyframes", lambda: _frames(args, source), timings, context=post if post.ok else None)
         timings.setdefault("transcript_ms", 0)
         timings.setdefault("keyframes_ms", 0)
         timings["total_ms"] = round((perf_counter() - started) * 1000)

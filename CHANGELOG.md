@@ -2,6 +2,16 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.3.4] - 2026-12-28
+
+### Fixed
+- **P0: Separate `verified_hits` from `unverified_fallback_hits` (`search/pipeline.py`)**: Unverified or failed candidates (e.g. `auth_required` from DDG) no longer consume verified video quota or block fallback to subsequent providers (e.g. Bing) that return stream-verified videos; unverified candidates only backfill when verified hits are exhausted.
+- **P1: Primary-evidence post-resolve relevance & provenance (`search/pipeline.py`, `schemas.py`)**: Post-resolve relevance now evaluates verified resolved metadata (`title`, `text_content`, `author`, `tags`) as primary evidence without letting stale search snippets mask irrelevant posts, recording both `pre_resolve_relevance` and `post_resolve_relevance`.
+- **P1: Accurate `provider_used` / `providers_used` / `discovery_provider` (`search/pipeline.py`, `schemas.py`)**: Derived `provider_used` and `providers_used` from the final returned hits instead of locking to the first provider whose candidates were later filtered out, while preserving `discovery_provider`.
+- **P1: Separated `search_ms` vs `resolve_hits_ms` timings & per-query deadline checks (`search/pipeline.py`)**: Stopped double-counting metadata resolve time inside `search_ms`; added per-query `remaining()` checks so budget exhaustion stops launching extra queries and preserves already-discovered candidates as `skipped`/`timeout` instead of dropping them.
+- **P1: Stage-aware ASR/download error messages & CLI error context (`transcript.py`, `cli.py`)**: Stopped `_asr_error` from mislabeling `download` stage failures as Hugging Face model download errors; preserved known `platform`/`id`/`canonical_url` and sanitized stage/exception type in `cli._call` fallback errors.
+- **P2: Short-circuit X non-AV posts, `limit_returned`, and VAD-bounded speech coverage (`cli.py`, `search/pipeline.py`, `transcript.py`)**: Skipped `transcript` and `keyframes` on resolved X posts with no video/audio streams; added `resolve_summary.limit_returned`; added `asr_metrics.effective_speech_coverage_ratio`.
+
 ## [0.3.3] - 2026-12-28
 
 ### Fixed

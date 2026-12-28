@@ -1,6 +1,6 @@
 [project]
 name = "social-reader"
-version = "0.3.3"
+version = "0.3.4"
 description = "Read public social media posts, transcripts, keyframes, and audio A/V sync via MCP and CLI"
 readme = "README.md"
 requires-python = ">=3.11"

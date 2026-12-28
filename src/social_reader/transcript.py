@@ -282,15 +282,20 @@ def _asr_error(exc, result, settings):
                          hint="Install external ffmpeg on PATH or pin av<17 (e.g. av==16.0.1).")
     if isinstance(exc, ImportError):
         return ErrorInfo(code="asr_unavailable", message="Could not import the local ASR backend.", hint=ASR_HINT)
-    error = classify_network_error(exc, label="Hugging Face", trust_env_proxy=settings.trust_env_proxy,
-                                   use_system_certs=settings.use_system_certs)
     step = next(reversed(result.timings_ms), "import").removesuffix("_ms")
+    is_hf_stage = step in {"model_load", "import"} or "huggingface" in detail
+    label = "Hugging Face" if is_hf_stage else step
+    error = classify_network_error(exc, label=label, trust_env_proxy=settings.trust_env_proxy,
+                                   use_system_certs=settings.use_system_certs)
+    error.stage = error.stage or step
     if error.code == "timeout":
-        error.stage = step
         return error
-    if error.code != "upstream_error" or any(isinstance(e, (httpx.HTTPError, ConnectionError, TimeoutError))
-                                             for e in causes) or "huggingface" in detail:
+    has_net_cause = any(isinstance(e, (httpx.HTTPError, ConnectionError, TimeoutError)) for e in causes)
+    if is_hf_stage and (error.code != "upstream_error" or has_net_cause or "huggingface" in detail):
         error.message = f"Hugging Face model download failed ({error.code})."
+        return error
+    if not is_hf_stage and (error.code != "upstream_error" or has_net_cause):
+        error.message = f"Media {step} failed ({error.code}: {type(exc).__name__})."
         return error
     hint = {
         "decode": "Check the audio track, FFmpeg and the decoded PCM size limit (256 MiB).",
@@ -425,6 +430,11 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                     "speech_seconds": round(speech_sec, 2) if speech_sec is not None else None,
                     "speech_ratio": round(speech_sec / dur, 3) if speech_sec is not None and dur and dur > 0 else None,
                     "segment_coverage_ratio": round(min(1.0, covered / dur), 3) if dur and dur > 0 and covered > 0 else None,
+                    "effective_speech_coverage_ratio": (
+                        round(min(speech_sec, covered) / dur, 3)
+                        if speech_sec is not None and dur and dur > 0 and covered > 0
+                        else None
+                    ),
                     "transcribe_ms": t_ms,
                     "rtf": round((t_ms / 1000.0) / dur, 3) if dur and dur > 0 else None,
                     "avg_logprob": avg_lp,

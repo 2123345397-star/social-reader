@@ -582,13 +582,13 @@ def test_search_resolve_timeout_keeps_hits_as_partial_success():
     assert res.error is None
     assert len(res.hits) == 3
     assert all(h.resolve_status == "timeout" and h.resolve_error_code == "timeout" for h in res.hits)
-    assert res.resolve_summary == {"requested": 3, "succeeded": 0, "failed": 0, "timed_out": 3, "skipped": 0}
+    assert res.resolve_summary == {"requested": 3, "succeeded": 0, "failed": 0, "timed_out": 3, "skipped": 0, "limit_returned": 3}
 
 
 def test_search_resolve_exception_recorded_per_hit_not_swallowed():
     def flaky_resolve(url: str) -> ResolveResult:
         if url.endswith("/401"):
-            return ResolveResult(platform="x", id="401", canonical_url=url, text_content="ok")
+            return ResolveResult(platform="x", id="401", canonical_url=url, text_content="奶蛙 ok")
         raise ValueError("bad payload cookie=topsecret")
 
     res = search_social(
@@ -606,7 +606,7 @@ def test_search_resolve_exception_recorded_per_hit_not_swallowed():
     assert res.hits[1].resolve_error_code == "upstream_error"
     assert "ValueError" in (res.hits[1].resolve_error_message or "")
     assert "topsecret" not in res.model_dump_json()
-    assert res.resolve_summary == {"requested": 2, "succeeded": 1, "failed": 1, "timed_out": 0, "skipped": 0}
+    assert res.resolve_summary == {"requested": 2, "succeeded": 1, "failed": 1, "timed_out": 0, "skipped": 0, "limit_returned": 2}
     assert any("Resolved 1 of 2" in w and "1 failed" in w for w in res.warnings)
 
 
@@ -844,5 +844,137 @@ def test_p2_douyin_playwm_caps_keyframe_window_to_metadata_duration(tmp_path):
     )
     assert len(sampled) == 6
     assert max(sampled) <= 13.73
+
+
+def test_v034_p0_unverified_fallback_does_not_block_verified_video_from_next_provider():
+    from social_reader.schemas import ErrorInfo, MediaItem
+
+    def prov(name: str, q: str, n: int) -> list[RawHit]:
+        if name == "ddg":
+            return [RawHit(url=_u(X_HOST, "/u/status/1101"), title="奶蛙 DDG", source="ddg")]
+        return [RawHit(url=_u(X_HOST, "/u/status/1102"), title="奶蛙 Bing", source="bing")]
+
+    def resolve_fn(url: str) -> ResolveResult:
+        if url.endswith("/1101"):
+            return ResolveResult(
+                ok=False, platform="x", id="1101", canonical_url=url,
+                error=ErrorInfo(code="auth_required", message="Login required"),
+            )
+        return ResolveResult(
+            ok=True, platform="x", id="1102", canonical_url=url, text_content="奶蛙 实拍视频",
+            media_urls=[MediaItem(type="video", url=_u(EX_HOST, "/frog.mp4"))],
+        )
+
+    res = search_social(
+        "x", "奶蛙", limit=1, media_type="video", resolve=True, provider="auto",
+        provider_fn=prov, resolve_fn=resolve_fn, settings=Settings(),
+    )
+    assert res.ok is True and [h.video_id for h in res.hits] == ["1102"]
+    assert res.hits[0].media_verified is True and res.hits[0].media_type == "video"
+    assert res.provider_used == "bing" and res.providers_used == ["bing"]
+    assert res.discovery_provider == "ddg"
+    assert res.resolve_summary is not None and res.resolve_summary["limit_returned"] == 1
+
+
+def test_v034_p1_stale_search_snippet_cannot_override_irrelevant_resolved_content():
+    from social_reader.schemas import MediaItem
+
+    def resolve_fn(url: str) -> ResolveResult:
+        return ResolveResult(
+            ok=True, platform="x", id="1201", canonical_url=url,
+            text_content="完全无关的天气预报 明日多云",
+            media_urls=[MediaItem(type="video", url=_u(EX_HOST, "/weather.mp4"))],
+        )
+
+    res = search_social(
+        "x", "奶蛙", limit=1, media_type="video", resolve=True, provider="bing",
+        provider_fn=lambda p, q, n: [RawHit(url=_u(X_HOST, "/u/status/1201"), title="奶蛙（旧摘要）", source=p)],
+        resolve_fn=resolve_fn, settings=Settings(),
+    )
+    assert res.hits == [] and res.status == "no_results"
+    assert any("did not match the query" in w for w in res.warnings)
+
+
+def test_v034_p1_search_ms_separated_from_resolve_hits_ms():
+    import time
+
+    def slow_resolve(url: str) -> ResolveResult:
+        time.sleep(0.12)
+        return ResolveResult(ok=True, platform="x", id="1301", canonical_url=url, text_content="奶蛙 video")
+
+    res = search_social(
+        "x", "奶蛙", limit=1, resolve=True, provider="bing",
+        provider_fn=lambda p, q, n: [RawHit(url=_u(X_HOST, "/u/status/1301"), title="奶蛙", source=p)],
+        resolve_fn=slow_resolve, settings=Settings(),
+    )
+    assert res.ok is True
+    assert res.timings_ms["resolve_hits_ms"] >= 100
+    assert res.timings_ms["search_ms"] < 60
+
+
+def test_v034_p1_budget_expiry_stops_next_query_and_preserves_discovered_hits():
+    import time
+
+    calls = []
+
+    def slow_provider(prov: str, q: str, n: int) -> list[RawHit]:
+        calls.append(q)
+        time.sleep(0.10)
+        return [RawHit(url=_u(X_HOST, "/u/status/1401"), title="奶蛙", source=prov)]
+
+    res = search_social(
+        "x", "奶蛙", limit=2, resolve=True, provider="bing",
+        provider_fn=slow_provider,
+        resolve_fn=lambda url: ResolveResult(ok=True, platform="x", id="1401", canonical_url=url, text_content="奶蛙"),
+        settings=Settings(total_timeout_sec=0.08),
+    )
+    assert len(calls) == 1
+    assert res.ok is True and len(res.hits) == 1
+    assert res.hits[0].video_id == "1401"
+    assert res.hits[0].resolve_status in {"skipped", "timeout"}
+
+
+def test_v034_p1_transcript_download_error_not_mislabeled_as_huggingface():
+    from social_reader.schemas import TranscriptResult
+    from social_reader.transcript import _asr_error
+
+    tr = TranscriptResult(platform="x", timings_ms={"download_ms": 3350})
+    err = _asr_error(httpx.ConnectError("connection reset"), tr, Settings())
+    assert "Hugging Face" not in err.message
+    assert "download" in err.message.lower()
+    assert err.stage == "download"
+
+
+def test_v034_p1_cli_call_preserves_context_and_short_circuits_x_non_av(monkeypatch, capsys):
+    from social_reader.schemas import MediaItem
+
+    called: list[str] = []
+    monkeypatch.setattr(
+        cli, "resolve_link",
+        lambda url, **kw: ResolveResult(
+            platform="x", id="2103243305685225779", canonical_url=_u(X_HOST, "/NASA/status/2103243305685225779"),
+            text_content="Photo post", media_urls=[MediaItem(type="image", url=_u(EX_HOST, "/a.jpg"))],
+        ),
+    )
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: (called.append("tr"), None)[1])
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: (called.append("kf"), None)[1])
+    assert cli.main(["read", _u(X_HOST, "/NASA/status/2103243305685225779"), "--asr", "--keyframes"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert called == [] and payload["ok"] is True and payload["content_read"] is True
+
+    monkeypatch.setattr(
+        cli, "resolve_link",
+        lambda url, **kw: ResolveResult(
+            platform="x", id="1913741455870304333", canonical_url=_u(X_HOST, "/SC_ESPN/status/1913741455870304333"),
+            media_urls=[MediaItem(type="video", url=_u(EX_HOST, "/v.mp4"))],
+        ),
+    )
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert cli.main(["read", _u(X_HOST, "/SC_ESPN/status/1913741455870304333"), "--no-transcript", "--keyframes"]) == 0
+    p2 = json.loads(capsys.readouterr().out)
+    kf = p2["keyframes"]
+    assert kf["platform"] == "x" and kf["id"] == "1913741455870304333"
+    assert "RuntimeError" in kf["error"]["message"]
+
 
 

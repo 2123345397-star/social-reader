@@ -81,6 +81,10 @@ def get_search_provider_statuses() -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in _provider_last_status.items()}
 
 
+def _base_provider(source: str) -> str:
+    return source.split(":", 1)[0] if source else ""
+
+
 def _extract_query_features(query: str) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
     """Extract handles, core CJK entities, CJK bigrams, core Latin tokens, and weak genre tokens."""
     cleaned = query.strip()
@@ -182,7 +186,6 @@ def _assess_relevance_text(
             if re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", haystack) or tok in haystack:
                 return "medium", "weak_genre_query_match"
 
-    # If original_query has core entities, matching only a weak genre word (e.g. "video") is NOT relevant.
     if has_core and weak_tokens:
         matched_weak = any(
             re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", text_haystack) or tok in text_haystack
@@ -212,23 +215,30 @@ def _assess_post_resolve_relevance(
     res: ResolveResult,
     original_query: str,
 ) -> tuple[str, str]:
-    """Re-evaluate relevance using verified resolved metadata (title, text, author, tags)."""
-    text_parts: list[str] = []
-    for part in (hit.title, hit.snippet, res.title, res.display_title, res.text_content):
+    """Re-evaluate relevance using verified resolved metadata as primary evidence.
+
+    Stale search engine titles/snippets are only consulted when resolved metadata is empty,
+    so an irrelevant post cannot hide behind a stale search snippet.
+    """
+    resolved_parts: list[str] = []
+    for part in (res.title, res.display_title, res.text_content):
         if isinstance(part, str) and part.strip():
-            text_parts.append(part.strip())
+            resolved_parts.append(part.strip())
     if res.author:
         if res.author.name and res.author.name.strip():
-            text_parts.append(res.author.name.strip())
+            resolved_parts.append(res.author.name.strip())
         if res.author.handle and res.author.handle.strip():
-            text_parts.append(f"@{res.author.handle.strip().lstrip('@')}")
+            resolved_parts.append(f"@{res.author.handle.strip().lstrip('@')}")
     if res.tags:
-        text_parts.extend(t.strip() for t in res.tags if isinstance(t, str) and t.strip())
+        resolved_parts.extend(t.strip() for t in res.tags if isinstance(t, str) and t.strip())
     url_part = res.canonical_url or hit.canonical_url or ""
-    rel, reason = _assess_relevance_text(text_parts, url_part, original_query, hit.applied_query)
-    if rel == "low" and reason == "no_query_overlap":
-        reason = "post_resolve_no_query_overlap"
-    return rel, reason
+    if resolved_parts:
+        rel, reason = _assess_relevance_text(resolved_parts, url_part, original_query, hit.applied_query)
+        if rel == "low" and reason == "no_query_overlap":
+            reason = "post_resolve_no_query_overlap"
+        return rel, reason
+    fallback_parts = [part for part in (hit.title, hit.snippet) if part and part.strip()]
+    return _assess_relevance_text(fallback_parts, url_part, original_query, hit.applied_query)
 
 
 def _infer_url_media_type(url: str, platform: SearchPlatform, kind: str | None = None) -> str:
@@ -424,6 +434,7 @@ def _apply_future_result(
     fut: Future,
     original_query: str,
 ) -> None:
+    hit.pre_resolve_relevance = hit.pre_resolve_relevance or hit.relevance
     try:
         res = fut.result(timeout=0)
     except (FutureTimeoutError, TimeoutError):
@@ -449,6 +460,7 @@ def _apply_future_result(
             hit.media_type = _resolved_media_type(res)
             hit.media_verified = True
             rel, reason = _assess_post_resolve_relevance(hit, res, original_query)
+            hit.post_resolve_relevance = rel
             hit.relevance = rel
             hit.relevance_reason = reason
         else:
@@ -472,11 +484,7 @@ def _enrich_hits(
     resolver: Resolver | None,
     resolve_fn: Callable[[str], ResolveResult] | None,
 ) -> dict[str, int]:
-    """Resolve search hits concurrently, preserving every hit completed before the deadline.
-
-    Uses concurrent.futures.wait() so a slow first future never clobbers faster completed hits,
-    and daemon threads with cooperative cancellation so timeouts never hang CLI exit.
-    """
+    """Resolve search hits concurrently, preserving every hit completed before the deadline."""
     total = len(hits)
     workers = max(1, min(3, total))
     sem = BoundedSemaphore(workers)
@@ -512,6 +520,7 @@ def _enrich_hits(
             cancel_event.reset(tok)
 
     for hit in hits:
+        hit.pre_resolve_relevance = hit.pre_resolve_relevance or hit.relevance
         try:
             remaining()
         except (TimeoutError, UrlGuardError):
@@ -555,6 +564,17 @@ def _enrich_hits(
     }
 
 
+def _finalize_providers(result: SearchResult, discovery_provider: str | None, succeeded_providers: list[str]) -> None:
+    """Derive providers_used and provider_used from the actual returned hits."""
+    result.discovery_provider = discovery_provider
+    used = list(dict.fromkeys(_base_provider(h.source) for h in result.hits if h.source))
+    result.providers_used = used
+    if used:
+        result.provider_used = used[0]
+    else:
+        result.provider_used = discovery_provider or (succeeded_providers[0] if succeeded_providers else None)
+
+
 @timed
 def search_social(
     platform: SearchPlatform,
@@ -595,9 +615,8 @@ def search_social(
         return result
 
     settings = settings or Settings.from_env()
-    search_started = perf_counter()
+    pure_search_ms = 0
 
-    # Over-collect candidates when --resolve will filter by media_type or post-resolve relevance.
     if resolve and media_type != "any":
         candidate_cap = min(25, max(limit * 3, limit + 4))
     elif resolve:
@@ -608,9 +627,11 @@ def search_social(
     # Optional Layer 3: query expansion via unauthenticated Douyin suggest (2-3s, soft-fail).
     if expand_sug:
         if platform == "douyin":
+            t_sug = perf_counter()
             sugs, warn = (sug_fn(result.query) if sug_fn else fetch_douyin_sug(
                 result.query, settings, client=http_client, resolver=resolver
             ))
+            pure_search_ms += round((perf_counter() - t_sug) * 1000)
             result.expanded_queries = sugs
             if warn:
                 result.warnings.append(warn)
@@ -618,19 +639,24 @@ def search_social(
             result.warnings.append("Query suggest expansion (--expand-sug) is currently Douyin-only; skipped for X.")
 
     def call_provider(name: str, q_str: str) -> list[RawHit]:
-        if provider_fn is not None:
-            return provider_fn(name, q_str, candidate_cap)
-        if name == "sidecar":
-            return search_sidecar(platform, q_str, candidate_cap, settings, client=http_client, resolver=resolver)
-        if name == "searxng":
-            return search_searxng(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
-        if name == "api":
-            return search_api(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
-        if name == "ddg":
-            return search_ddg_html(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
-        if name == "bing":
-            return search_bing_public(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
-        raise UrlGuardError("invalid_input", f"Unknown search provider: {name}")
+        nonlocal pure_search_ms
+        t_q = perf_counter()
+        try:
+            if provider_fn is not None:
+                return provider_fn(name, q_str, candidate_cap)
+            if name == "sidecar":
+                return search_sidecar(platform, q_str, candidate_cap, settings, client=http_client, resolver=resolver)
+            if name == "searxng":
+                return search_searxng(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
+            if name == "api":
+                return search_api(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
+            if name == "ddg":
+                return search_ddg_html(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
+            if name == "bing":
+                return search_bing_public(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
+            raise UrlGuardError("invalid_input", f"Unknown search provider: {name}")
+        finally:
+            pure_search_ms += round((perf_counter() - t_q) * 1000)
 
     chain = _provider_chain(provider, platform, settings)
     queries = _build_queries(platform, result.query, media_type=media_type)
@@ -641,12 +667,16 @@ def search_social(
     attempts: list[ProviderAttempt] = []
     total_filtered_irrelevant = 0
     total_filtered_media = 0
+    discovery_provider: str | None = None
 
-    resolved_kept: list[SearchHit] = []
+    # Separate verified hits from unverified fallbacks so failed/unverified items never consume verified video quota.
+    verified_hits: list[SearchHit] = []
+    unverified_fallback_hits: list[SearchHit] = []
     agg_summary = {"requested": 0, "succeeded": 0, "failed": 0, "timed_out": 0, "skipped": 0}
     dropped_post_resolve_media = 0
     dropped_post_resolve_irrelevant = 0
     resolve_total_ms = 0
+    budget_exhausted = False
 
     def collect(
         raw_hits: list[RawHit],
@@ -657,7 +687,7 @@ def search_social(
         target_list: list[SearchHit],
         cap: int,
     ) -> int:
-        nonlocal total_filtered_irrelevant, total_filtered_media
+        nonlocal total_filtered_irrelevant, total_filtered_media, discovery_provider
         attempt.raw_hits += len(raw_hits)
         added = 0
         for raw in raw_hits:
@@ -683,6 +713,7 @@ def search_social(
                     attempt.filtered_irrelevant += 1
                     total_filtered_irrelevant += 1
                     continue
+            norm.pre_resolve_relevance = norm.relevance
             if not _matches_media_filter(norm, media_type, post_resolve=False):
                 attempt.filtered_media_type += 1
                 total_filtered_media += 1
@@ -695,23 +726,32 @@ def search_social(
             target_list.append(norm)
             attempt.accepted_hits += 1
             added += 1
+            if discovery_provider is None:
+                discovery_provider = prov_name
             if len(target_list) >= cap:
                 break
         return added
 
     def resolve_and_backfill(batch_pool: list[SearchHit], prov_name: str) -> None:
-        nonlocal dropped_post_resolve_media, dropped_post_resolve_irrelevant, resolve_total_ms
+        nonlocal dropped_post_resolve_media, dropped_post_resolve_irrelevant, resolve_total_ms, budget_exhausted
         if not batch_pool:
             return
         batch_pool.sort(key=lambda h: _sort_key_for_hit(h, media_type))
         idx = 0
-        while idx < len(batch_pool) and len(resolved_kept) < limit:
+        while idx < len(batch_pool) and len(verified_hits) < limit:
             try:
                 remaining()
             except (TimeoutError, UrlGuardError):
+                budget_exhausted = True
+                # Preserve already-discovered candidates as skipped/unverified fallbacks rather than dropping them.
+                for leftover in batch_pool[idx:]:
+                    leftover.resolve_status = "skipped"
+                    leftover.resolve_error_code = "timeout"
+                    leftover.resolve_error_message = "Time budget expired before metadata resolve could start."
+                    agg_summary["skipped"] += 1
+                    unverified_fallback_hits.append(leftover)
                 break
-            needed = limit - len(resolved_kept)
-            # Resolve up to 3 candidates at a time (or needed + 1 when filtering media) to limit cost while backfilling.
+            needed = limit - len(verified_hits)
             step = max(1, min(3, needed + (1 if media_type != "any" else 0)))
             chunk = batch_pool[idx : idx + step]
             idx += step
@@ -729,19 +769,29 @@ def search_social(
                 if prov_name in _WEB_PROVIDERS and h.resolve_status == "ok" and h.relevance == "low":
                     dropped_post_resolve_irrelevant += 1
                     continue
-                if media_type != "any" and not _matches_media_filter(h, media_type, post_resolve=True):
-                    dropped_post_resolve_media += 1
-                    continue
-                resolved_kept.append(h)
+                if media_type != "any":
+                    if not _matches_media_filter(h, media_type, post_resolve=True):
+                        dropped_post_resolve_media += 1
+                        continue
+                    if h.media_verified and h.media_type == media_type:
+                        verified_hits.append(h)
+                    else:
+                        unverified_fallback_hits.append(h)
+                else:
+                    if h.resolve_status == "ok":
+                        verified_hits.append(h)
+                    else:
+                        unverified_fallback_hits.append(h)
 
     for prov in chain:
         try:
             remaining()
         except (TimeoutError, UrlGuardError):
-            if hits or resolved_kept:
+            budget_exhausted = True
+            if hits or verified_hits or unverified_fallback_hits:
                 result.warnings.append("Search time budget expired; returning partial hits collected so far.")
                 break
-            result.timings_ms["search_ms"] = round((perf_counter() - search_started) * 1000)
+            result.timings_ms["search_ms"] = pure_search_ms
             result.provider_attempts = attempts
             result.status = "timeout"
             result.error = ErrorInfo(code="timeout", stage="search", message="Search stage exceeded its time budget.")
@@ -758,6 +808,11 @@ def search_social(
 
         for idx, q_str in enumerate(prov_queries):
             if len(target_buf) >= target_cap:
+                break
+            try:
+                remaining()
+            except (TimeoutError, UrlGuardError):
+                budget_exhausted = True
                 break
             attempt.queries_run += 1
             try:
@@ -785,13 +840,11 @@ def search_social(
             if raw_hits:
                 added = collect(raw_hits, prov, attempt, applied_q=result.query, target_list=target_buf, cap=target_cap)
                 prov_added += added
-                if added > 0:
-                    result.provider_used = result.provider_used or prov
             if len(target_buf) >= target_cap or (not resolve and idx == 0 and len(target_buf) >= max(3, limit // 2)):
                 break
 
         # Query expansion runs even when the original query yielded 0 hits on a working provider.
-        if not prov_failed and expand_sug and result.expanded_queries and len(target_buf) < target_cap and prov != "sidecar":
+        if not prov_failed and not budget_exhausted and expand_sug and result.expanded_queries and len(target_buf) < target_cap and prov != "sidecar":
             extras = _select_expansions(result.query, result.expanded_queries, max_count=2)
             for sq in extras:
                 if len(target_buf) >= target_cap:
@@ -799,6 +852,7 @@ def search_social(
                 try:
                     remaining()
                 except (TimeoutError, UrlGuardError):
+                    budget_exhausted = True
                     break
                 if sq not in result.applied_queries:
                     result.applied_queries.append(sq)
@@ -811,8 +865,6 @@ def search_social(
                 if extra_raw:
                     added = collect(extra_raw, prov, attempt, applied_q=sq, target_list=target_buf, cap=target_cap)
                     prov_added += added
-                    if added > 0:
-                        result.provider_used = result.provider_used or prov
 
         attempt.duration_ms = round((perf_counter() - prov_started) * 1000)
         attempts.append(attempt)
@@ -827,22 +879,26 @@ def search_social(
 
         if resolve and prov_candidates:
             resolve_and_backfill(prov_candidates, prov)
-            if len(resolved_kept) >= limit:
+            if len(verified_hits) >= limit:
                 break
-        elif not prov_failed and prov_added > 0:
+        elif not resolve and not prov_failed and prov_added > 0:
             has_usable = any(h.relevance != "low" for h in hits)
             if has_usable or prov == "sidecar":
                 break
+        if budget_exhausted:
+            break
 
     result.provider_attempts = attempts
-    result.timings_ms["search_ms"] = round((perf_counter() - search_started) * 1000)
+    result.timings_ms["search_ms"] = pure_search_ms
+
+    combined_hits = (verified_hits + unverified_fallback_hits) if resolve else hits
 
     if total_filtered_irrelevant > 0:
         high_irrelevant = any(
             a.provider == "bing" and a.filtered_irrelevant >= 3 and a.accepted_hits == 0
             for a in attempts
         )
-        if not (resolved_kept if resolve else hits) or high_irrelevant:
+        if not combined_hits or high_irrelevant:
             result.warnings.append(
                 f"Filtered {total_filtered_irrelevant} low_relevance result(s) that did not match the query. "
                 f"Configure SOCIAL_READER_SEARXNG_URL or SOCIAL_READER_SEARCH_API_KEY for reliable cloud search."
@@ -856,8 +912,7 @@ def search_social(
     failed_providers = [a.provider for a in attempts if not a.ok]
 
     if resolve:
-        if agg_summary["requested"] > 0:
-            result.resolve_summary = agg_summary
+        if agg_summary["requested"] > 0 or agg_summary["skipped"] > 0:
             result.timings_ms["resolve_hits_ms"] = resolve_total_ms
             progress(f"resolve hits done {resolve_total_ms}ms")
         if dropped_post_resolve_irrelevant:
@@ -869,17 +924,20 @@ def search_social(
                 f"Filtered {dropped_post_resolve_media} resolved hit(s) whose media_type was not '{media_type}'."
             )
 
-        if not resolved_kept:
+        if not combined_hits:
+            if agg_summary["requested"] > 0 or agg_summary["skipped"] > 0:
+                result.resolve_summary = {**agg_summary, "limit_returned": 0}
             if not succeeded_providers:
                 result.ok = False
                 result.error = last_error or ErrorInfo(code="upstream_error", stage="search", message="All search providers failed.")
                 result.status = "timeout" if result.error.code == "timeout" else "provider_blocked"
+                _finalize_providers(result, discovery_provider, succeeded_providers)
                 return result
             result.ok = True
             result.error = None
             result.status = "no_results"
-            result.partial_success = bool(failed_providers or agg_summary["timed_out"] or agg_summary["failed"])
-            result.provider_used = result.provider_used or succeeded_providers[0]
+            result.partial_success = bool(failed_providers or agg_summary["timed_out"] or agg_summary["failed"] or budget_exhausted)
+            _finalize_providers(result, discovery_provider, succeeded_providers)
             if agg_summary["timed_out"] or agg_summary["failed"]:
                 result.warnings.append(
                     f"Resolved {agg_summary['succeeded']} of {agg_summary['requested']} search hits "
@@ -891,15 +949,21 @@ def search_social(
                 )
             return result
 
-        resolved_kept.sort(key=lambda h: _sort_key_for_hit(h, media_type))
-        result.hits = resolved_kept[:limit]
+        verified_hits.sort(key=lambda h: _sort_key_for_hit(h, media_type))
+        unverified_fallback_hits.sort(key=lambda h: _sort_key_for_hit(h, media_type))
+        result.hits = (verified_hits + unverified_fallback_hits)[:limit]
+        if agg_summary["requested"] > 0 or agg_summary["skipped"] > 0:
+            result.resolve_summary = {**agg_summary, "limit_returned": len(result.hits)}
         result.ok = True
-        result.partial_success = bool(failed_providers or agg_summary["timed_out"] or agg_summary["failed"])
+        result.partial_success = bool(
+            failed_providers or agg_summary["timed_out"] or agg_summary["failed"] or agg_summary["skipped"] or budget_exhausted
+        )
         result.status = "partial_success" if result.partial_success else "ok"
-        if agg_summary["timed_out"] or agg_summary["failed"]:
+        _finalize_providers(result, discovery_provider, succeeded_providers)
+        if agg_summary["timed_out"] or agg_summary["failed"] or agg_summary["skipped"]:
             result.warnings.append(
                 f"Resolved {agg_summary['succeeded']} of {agg_summary['requested']} search hits "
-                f"({agg_summary['failed']} failed, {agg_summary['timed_out']} timed out)."
+                f"({agg_summary['failed']} failed, {agg_summary['timed_out']} timed out, {agg_summary['skipped']} skipped)."
             )
         if media_type != "any":
             unverified = sum(1 for h in result.hits if not h.media_verified)
@@ -914,12 +978,13 @@ def search_social(
             result.ok = False
             result.error = last_error or ErrorInfo(code="upstream_error", stage="search", message="All search providers failed.")
             result.status = "timeout" if result.error.code == "timeout" else "provider_blocked"
+            _finalize_providers(result, discovery_provider, succeeded_providers)
             return result
         result.ok = True
         result.error = None
         result.status = "no_results"
-        result.partial_success = bool(failed_providers)
-        result.provider_used = result.provider_used or succeeded_providers[0]
+        result.partial_success = bool(failed_providers or budget_exhausted)
+        _finalize_providers(result, discovery_provider, succeeded_providers)
         if failed_providers:
             result.warnings.append(
                 f"No matching results from {', '.join(succeeded_providers)} (earlier provider(s) failed: {', '.join(failed_providers)}); "
@@ -934,8 +999,9 @@ def search_social(
     hits.sort(key=lambda h: _sort_key_for_hit(h, media_type))
     result.hits = hits[:limit]
     result.ok = True
-    result.partial_success = bool(failed_providers)
+    result.partial_success = bool(failed_providers or budget_exhausted)
     result.status = "partial_success" if result.partial_success else "ok"
+    _finalize_providers(result, discovery_provider, succeeded_providers)
     if media_type != "any" and result.hits:
         unverified = sum(1 for h in result.hits if not h.media_verified)
         if unverified:
