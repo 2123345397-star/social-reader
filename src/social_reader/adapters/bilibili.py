@@ -9,6 +9,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.extractor.bilibili import BiliBiliIE as YtDlpBiliBiliIE
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from .._media_cache import short_link
 from ..config import Settings
 from ..cookies import with_cookie_access
 from ..schemas import Author, ErrorInfo, MediaItem, ResolveResult, TranscriptResult
@@ -40,19 +41,47 @@ VIEW_FALLBACK_WARNING = (
 )
 
 
+def av_to_bv(aid: int) -> str:
+    if not 0 < aid < 1 << 51:
+        raise ValueError("Invalid Bilibili aid.")
+    alphabet = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf"
+    value = (aid | (1 << 51)) ^ 23442827791579
+    chars = list("BV1000000000")
+    for index in range(11, 2, -1):
+        value, digit = divmod(value, 58)
+        chars[index] = alphabet[digit]
+    chars[3], chars[9] = chars[9], chars[3]
+    chars[4], chars[7] = chars[7], chars[4]
+    return "".join(chars)
+
+
+def _bv_url(canonical_url: str) -> str | None:
+    match = re.fullmatch(r"https://www\.bilibili\.com/video/av([0-9]{1,16})(\?p=[0-9]+)?", canonical_url)
+    if match and 0 < (aid := int(match[1])) < 1 << 51:
+        return f"https://www.bilibili.com/video/{av_to_bv(aid)}{match[2] or ''}"
+    return None
+
+
+def retry_bv(url, extract, *args):
+    try:
+        return extract(url, *args)
+    except (KeyError, DownloadError, ExtractorError) as exc:
+        if not isinstance(exc, KeyError) and "bvid" not in str(exc).lower():
+            raise
+        if not (alternate := _bv_url(url)):
+            raise
+        return extract(alternate, *args)
+
+
 def bilibili_target(
     url: str, *, settings: Settings, http_client: httpx.Client | None = None, resolver: Resolver | None = None,
+    use_byo_cookie=False,
 ) -> tuple[str, str]:
     domains = DOMAINS["bilibili"]
     url = validate_url(url, resolve_dns=False, domains=domains)
     if urlsplit(url).hostname.removesuffix(".") == "b23.tv":
-        url = resolve_redirects(
-            url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
-            client=http_client, resolver=resolver, user_agent=settings.user_agent, domains=domains,
-            allow_fake_ip=settings.allow_fake_ip,
-            trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
-            proxy_url=settings.proxy_for("bilibili"),
-        )
+        url = short_link(url, "bilibili", settings, http_client, resolver, resolve_redirects, DOMAINS["bilibili"],
+                          use_byo_cookie=use_byo_cookie)
         validate_url(url, resolve_dns=False, domains=domains)
     parts = urlsplit(url)
     match = VIDEO_PATH.fullmatch(parts.path)
@@ -192,9 +221,12 @@ def resolve_bilibili(
     try:
         settings = settings or Settings.from_env()
         result.id, result.canonical_url = bilibili_target(
-            extract_url(url), settings=settings, http_client=http_client, resolver=resolver,
+            extract_url(url), settings=settings, http_client=http_client, resolver=resolver, use_byo_cookie=use_byo_cookie,
         )
-        result = resolve_metadata(result, settings, ytdlp_extract, use_byo_cookie)
+        def extract(target, opts):
+            return retry_bv(target, ytdlp_extract or extract_info, opts)
+
+        result = resolve_metadata(result, settings, extract, use_byo_cookie)
         if (
             not result.ok
             and result.error
@@ -212,7 +244,7 @@ def resolve_bilibili(
             result.warnings.append("Bilibili may cap playback at about 480p without sign-in.")
     except UrlGuardError as exc:
         result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
-    except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+    except (DownloadError, ExtractorError, OSError, ValueError, KeyError) as exc:
         result.error = access_error(exc, "bilibili", settings)
     return result
 
@@ -228,7 +260,7 @@ def fetch_bilibili_subtitles(
         settings = settings or Settings.from_env()
         url = f"https://www.bilibili.com/video/{url_or_id}" if VIDEO_ID.fullmatch(url_or_id) else extract_url(url_or_id)
         result.id, result.canonical_url = bilibili_target(
-            url, settings=settings, http_client=http_client, resolver=resolver,
+            url, settings=settings, http_client=http_client, resolver=resolver, use_byo_cookie=use_byo_cookie,
         )
     except UrlGuardError as exc:
         result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
@@ -239,11 +271,11 @@ def fetch_bilibili_subtitles(
             extract_options = options(settings, "bilibili", cookie) | {
                 "writesubtitles": True, "writeautomaticsub": True, "ignore_no_formats_error": True,
             }
-            info = (ytdlp_extract or _extract_subtitle_metadata)(result.canonical_url, extract_options)
+            info = retry_bv(result.canonical_url, ytdlp_extract or _extract_subtitle_metadata, extract_options)
         except UrlGuardError as exc:
             result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint)
             return result
-        except (DownloadError, ExtractorError, OSError, ValueError) as exc:
+        except (DownloadError, ExtractorError, OSError, ValueError, KeyError) as exc:
             result.error = access_error(exc, "bilibili", settings)
             return result
         return read_tracks(

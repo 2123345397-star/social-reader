@@ -1,6 +1,7 @@
 import json
 import re
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -10,6 +11,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 
 import httpx
 
+from .._media_cache import cached_lookup, stage
 from ..config import Settings
 from ..cookies import cookie_hint
 from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult, TranscriptResult
@@ -223,6 +225,14 @@ def _thread_entries(payload: dict, tweet_id: str) -> tuple[str, list[dict]]:
     return "\n\n".join(context), posts
 
 
+def _public_post(path, settings, enabled=True):
+    url = f"{API}{path}"
+    return cached_lookup("post", url, settings, "x", lambda: _fetch_json(
+        url, settings.timeout_sec, settings.user_agent, trust_env_proxy=settings.trust_env_proxy,
+        use_system_certs=settings.use_system_certs, proxy_url=settings.proxy_for("x"),
+    ), enabled=enabled)
+
+
 def resolve_x(
     url: str,
     *,
@@ -230,6 +240,7 @@ def resolve_x(
     use_byo_cookie: bool = False,
     settings: Settings | None = None,
     fetch_json: FetchJSON | None = None,
+    cache_enabled: bool = True,
 ) -> ResolveResult:
     match = STATUS_PATH.fullmatch(urlsplit(url).path)
     if match is None:
@@ -252,11 +263,7 @@ def resolve_x(
     def fetch(path: str) -> tuple[int, dict]:
         try:
             if fetch_json is None:
-                status, payload = _fetch_json(
-                    f"{API}{path}", settings.timeout_sec, settings.user_agent,
-                    trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
-                    proxy_url=settings.proxy_for("x"),
-                )
+                status, payload = _public_post(path, settings, cache_enabled)
             else:
                 status, payload = fetch_json(f"{API}{path}", settings.timeout_sec)
         except HTTPError as exc:
@@ -368,6 +375,7 @@ def fetch_x_subtitles(
     http_client: httpx.Client | None = None,
     resolver: Resolver | None = None,
     subtitle_downloader: SubtitleDownloader | None = None,
+    timing_result: TranscriptResult | None = None,
 ) -> TranscriptResult | None:
     """Try FxEmbed video captions without login before falling back to yt-dlp."""
     match = STATUS_PATH.fullmatch(urlsplit(url).path)
@@ -379,13 +387,11 @@ def fetch_x_subtitles(
     canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
     path = f"/{handle}/status/{tweet_id}" if handle else f"/status/{tweet_id}"
     try:
-        if fetch_json is None:
-            status, payload = _fetch_json(
-                f"{API}{path}", settings.timeout_sec, settings.user_agent,
-                trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
-            )
-        else:
-            status, payload = fetch_json(f"{API}{path}", settings.timeout_sec)
+        with stage(timing_result, "resolve_ms") if timing_result is not None else nullcontext():
+            if fetch_json is None:
+                status, payload = _public_post(path, settings, http_client is None and resolver is None)
+            else:
+                status, payload = fetch_json(f"{API}{path}", settings.timeout_sec)
     except UrlGuardError as exc:
         return TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
                                 error=ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint))

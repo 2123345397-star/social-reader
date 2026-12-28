@@ -11,7 +11,6 @@ from uuid import uuid4
 import httpx
 
 from ._media_cache import stage, timed
-from .adapters import detect_platform, routed_url
 from .adapters.douyin import resolve_douyin
 from .config import Settings
 from .keyframes import (
@@ -25,7 +24,7 @@ from .keyframes import (
     _time_bound,
 )
 from .schemas import AudioAnalysis, AudioResult, ErrorInfo, SyncEvent
-from .transcript import _id_url, _target
+from .transcript import _id_url, _route
 from .url_guard import URL_PATTERN, Resolver, UrlGuardError
 
 Mp3Extractor = Callable[[str, Path, Path, float | None, float | None, float], None]
@@ -267,9 +266,7 @@ def extract_audio(
         remote = bool(URL_PATTERN.search(raw)) or _id_url(raw) != raw
         if remote:
             result.source_type = "url"
-            url = routed_url(_id_url(raw), settings=settings, http_client=http_client, resolver=resolver)
-            platform = result.platform = detect_platform(url)
-            result.id, result.canonical_url = _target(url, platform, settings, http_client, resolver)
+            _route(raw, result, settings, http_client, resolver, use_byo_cookie)
         else:
             result.source_type, result.platform = "local_file", "local"
             media_file = _local_path(url_or_local_path)

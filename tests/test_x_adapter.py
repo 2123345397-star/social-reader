@@ -8,7 +8,7 @@ from social_reader.adapters import x
 from social_reader.adapters.x import resolve_x
 from social_reader.config import Settings
 
-SETTINGS = Settings()
+SETTINGS = Settings(media_cache_ttl_sec=0)  # Each test supplies a different urllib opener.
 
 
 @pytest.fixture

@@ -2,6 +2,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .._media_cache import short_link
 from ..config import Settings
 from ..schemas import ErrorInfo, Platform, ResolveResult
 from ..url_guard import DOMAINS, Resolver, UrlGuardError, extract_url, matches_domain, resolve_redirects, validate_url
@@ -24,19 +25,14 @@ def detect_platform(url: str) -> Platform:
 
 def routed_url(
     url_or_text: str, *, settings: Settings | None,
-    http_client: httpx.Client | None = None, resolver: Resolver | None = None,
+    http_client: httpx.Client | None = None, resolver: Resolver | None = None, use_byo_cookie=False,
 ) -> str:
     # Direct URLs supply IDs. Short-link requests validate DNS at each hop.
     url = validate_url(extract_url(url_or_text), resolve_dns=False)
     if urlsplit(url).hostname.removesuffix(".") == "t.co":
         settings = settings or Settings.from_env()
-        return resolve_redirects(
-            url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
-            client=http_client, resolver=resolver, user_agent=settings.user_agent,
-            allow_fake_ip=settings.allow_fake_ip,
-            trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
-            proxy_url=settings.proxy_for("x"),
-        )
+        return short_link(url, "x", settings, http_client, resolver, resolve_redirects,
+                          use_byo_cookie=use_byo_cookie)
     return url
 
 
@@ -45,7 +41,7 @@ def resolve_link(
 ) -> ResolveResult:
     platform: Platform = "unknown"
     try:
-        url = routed_url(url_or_text, settings=settings)
+        url = routed_url(url_or_text, settings=settings, use_byo_cookie=use_byo_cookie)
         platform = detect_platform(url)
         if platform == "x":
             return resolve_x(url, include_thread=include_thread, settings=settings, use_byo_cookie=use_byo_cookie)

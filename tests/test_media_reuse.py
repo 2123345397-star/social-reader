@@ -97,6 +97,7 @@ def test_douyin_shared_across_three_tools(tmp_path, monkeypatch):
         assert item.ok and item.duration_sec == item.media_duration_sec == 182.834
         assert item.metadata_duration_sec == 179.816
         assert "179.82s" in item.warnings[-1] and "182.83s" in item.warnings[-1]
+        assert "resolve_ms" in item.timings_ms
         assert "download_ms" not in item.timings_ms and "extract_ms" in item.timings_ms
 
 
@@ -108,10 +109,13 @@ def test_ocr_before_composition(tmp_path, monkeypatch, available):
     seen = []
 
     def run(args, **kw):
-        assert kw["shell"] is False and args[-1] == "chi_sim+eng"
+        assert kw["shell"] is False
+        if args[1] == "--list-langs":
+            return NS(stdout=b"chi_sim\neng", stderr=b"")
+        assert args[4:] == ["chi_sim+eng", "--psm", "6", "tsv"]
         assert Path(args[1]).read_bytes() == JPEG
         seen.append(args[1])
-        return NS(stdout=b"Repeated title\n" if len(seen) == 1 else b"Repeated title!\nNew")
+        return NS(stdout=b"Repeated title\n" if "frame-01" in args[1] else b"Repeated title!\nNew", stderr=b"", returncode=0)
 
     def compose(exe, paths, target, width, timeout):
         assert len(seen) == (2 if available else 0)
@@ -124,7 +128,7 @@ def test_ocr_before_composition(tmp_path, monkeypatch, available):
     )
     assert result.ok and "ocr_ms" in result.timings_ms
     if available:
-        assert result.ocr_text == "Repeated title\nNew"
+        assert result.ocr_text == "[00:02] Repeated title\n[00:07] New"
     else:
         assert "Tesseract" in result.warnings[-1]
 

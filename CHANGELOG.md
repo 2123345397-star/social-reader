@@ -2,6 +2,19 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.4] - 2026-12-27
+
+### Fixed
+- **Protect `stdout` JSON & MCP stdio from native C/C++ output (`cli.py`, `transcript.py`)**: Redirected both Python `sys.stdout` and OS file descriptor `1` to `stderr` under a reentrant lock during CLI execution and all native `faster-whisper`/`ctranslate2` calls, preventing UCX or native library messages from corrupting `json.loads()` or MCP JSON-RPC.
+- **Detect missing Tesseract language packs before OCR (`ocr.py`)**: Cached `tesseract --list-langs` probes (reading both `stdout` and `stderr`) and checked per-frame `stderr` even on exit code `0`, emitting explicit missing-pack warnings instead of silently falling back to English on Chinese frames.
+- **Classify video-only files as `no_transcript` (`transcript.py`)**: Detected FFmpeg missing-audio-stream errors on `-map 0:a:0` and returned `no_transcript` with a visual/OCR hint instead of `upstream_error`.
+- **Bilibili `av<id>` fallback to `BV` (`adapters/bilibili.py`, `keyframes.py`)**: Implemented offline deterministic `av_to_bv` conversion and automatic retry on `yt-dlp` `KeyError('bvid')` (preserving `?p=` page numbers) across `resolve`, subtitles, and media downloads.
+
+### Added
+- **Faster, timestamped OCR & blank-frame avoidance (`ocr.py`, `keyframes.py`, `schemas.py`)**: Added `--ocr-region subtitle|full` (default `subtitle` band crop), Tesseract TSV confidence filtering (`45–100`) with CJK-aware line reconstruction, parallel frame OCR, per-frame `KeyframeItem.ocr_text` + timestamped deduplicated `ocr_text`, and bounded blank/white/black transition frame resampling.
+- **Short-link/lookup cache & stage timings (`_media_cache.py`, `transcript.py`, `adapters/`)**: Added `resolve_ms` and `import_ms` timings and a 64-entry TTL-bounded public redirect/post lookup cache (partitioned by proxy/CA/Fake-IP scope and bypassed for authenticated or injected calls).
+- **Single-process compound CLI `social-reader read` (`cli.py`, `schemas.py`)**: Runs `resolve`, `transcript` (optional `--asr`), and `keyframes` (`--keyframes` or `--keyframes-on-no-speech`, `--contact-sheet`, `--ocr`) in one process so CLI-first cloud agents share the downloaded media and redirect caches without re-downloading.
+
 ## [0.2.3] - 2026-12-27
 
 ### Added

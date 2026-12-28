@@ -1,11 +1,14 @@
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from functools import lru_cache
 from inspect import signature
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from time import perf_counter
 from traceback import walk_tb
 from urllib.parse import urlsplit
@@ -14,7 +17,7 @@ import httpx
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
-from ._media_cache import stage, timed
+from ._media_cache import short_link, stage, timed
 from .adapters import detect_platform, routed_url
 from .adapters._fields import number, text
 from .adapters._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, fill_transcript, read_tracks
@@ -55,22 +58,18 @@ def _id_url(value: str) -> str:
 
 def _target(
     url: str, platform: Platform, settings: Settings,
-    http_client: httpx.Client | None, resolver: Resolver | None,
+    http_client: httpx.Client | None, resolver: Resolver | None, use_byo_cookie=False,
 ) -> tuple[str, str]:
     if platform == "youtube":
         video_id = youtube_video_id(url)
         return video_id, canonical_youtube(video_id)
     if platform == "bilibili":
-        return bilibili_target(url, settings=settings, http_client=http_client, resolver=resolver)
+        return bilibili_target(url, settings=settings, use_byo_cookie=use_byo_cookie,
+                               http_client=http_client, resolver=resolver)
     if platform == "douyin":
         if urlsplit(url).hostname.removesuffix(".") == "v.douyin.com":
-            url = resolve_redirects(
-                url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
-                client=http_client, resolver=resolver, user_agent=settings.user_agent, domains=DOMAINS["douyin"],
-                allow_fake_ip=settings.allow_fake_ip,
-                trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
-                proxy_url=settings.proxy_for("douyin"),
-            )
+            url = short_link(url, "douyin", settings, http_client, resolver, resolve_redirects, DOMAINS["douyin"],
+                             use_byo_cookie=use_byo_cookie)
             if detect_platform(url) != platform:
                 raise UrlGuardError("unsupported_domain", "The short link did not lead to Douyin.")
         if post := _post_parts(url):
@@ -80,6 +79,40 @@ def _target(
         handle, video_id = match.group("handle", "id")
         return video_id, f"https://x.com/{handle or 'i'}/status/{video_id}"
     raise UrlGuardError("invalid_input", ID_HINT)
+
+
+def _route(raw, result, settings, http_client, resolver, use_byo_cookie):
+    with stage(result, "resolve_ms"):
+        url = routed_url(_id_url(raw), settings=settings, http_client=http_client, resolver=resolver,
+                         use_byo_cookie=use_byo_cookie)
+        result.platform = detect_platform(url)
+        result.id, result.canonical_url = _target(url, result.platform, settings, http_client, resolver, use_byo_cookie)
+
+
+_stdout_lock = RLock()
+
+
+@contextmanager
+def _native_stdout_to_stderr():
+    # Native libraries can write straight to fd 1, bypassing Python streams.
+    with _stdout_lock:
+        for stream in (sys.stdout, sys.stderr):
+            with suppress(AttributeError, OSError, ValueError):
+                stream.flush()
+        saved = None
+        try:
+            with suppress(AttributeError, OSError, ValueError):
+                os.fstat(2)
+                saved = os.dup(1)
+                os.dup2(2, 1)
+            with redirect_stdout(sys.stderr):
+                yield
+        finally:
+            if saved is not None:
+                try:
+                    os.dup2(saved, 1)
+                finally:
+                    os.close(saved)
 
 
 _model_lock = Lock()
@@ -108,20 +141,43 @@ def clear_asr_model_cache():
         _model.cache_clear()
 
 
-def _decode_audio(audio, settings):
+class _NoAudioTrackError(Exception):
+    pass
+
+
+def _no_audio(result):
+    result.error = ErrorInfo(code="no_transcript", message="The video has no audio track.",
+                             hint="Use extract_keyframes (contact_sheet=true) or OCR to inspect on-screen text.")
+    return result
+
+
+def _decode_audio(audio, settings, *, probe_only=False):
     from .audio import AUDIO_INPUT_OPTIONS
     from .keyframes import _binary, _run
 
     ffmpeg = _binary("ffmpeg", settings.ffmpeg_path)
     if not ffmpeg:
         return None
+    if not probe_only:
+        try:
+            import numpy as np
+        except ImportError:
+            probe_only = True
+    output = ["-t", "0", "-f", "null", "-"] if probe_only else [
+        "-ac", "1", "-ar", "16000", "-f", "f32le", "-fs", str(MEDIA_LIMIT), "pipe:1"]
     try:
-        import numpy as np
-    except ImportError:
+        pcm = _run([ffmpeg, "-nostdin", "-v", "error", *AUDIO_INPUT_OPTIONS, "-i", str(audio.resolve()),
+                    "-map", "0:a:0", *output], max(60.0, settings.timeout_sec * 2)).stdout
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace").lower()
+        if any(msg in detail for msg in ("matches no streams", "does not contain any stream",
+                                         "stream specifier 'a:0'", "no audio")):
+            raise _NoAudioTrackError from exc
+        if probe_only:
+            return None
+        raise
+    if probe_only:
         return None
-    pcm = _run([ffmpeg, "-nostdin", "-v", "error", *AUDIO_INPUT_OPTIONS, "-i", str(audio.resolve()),
-                "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "-fs", str(MEDIA_LIMIT),
-                "pipe:1"], max(60.0, settings.timeout_sec * 2)).stdout
     if len(pcm) >= MEDIA_LIMIT:
         raise ValueError("Decoded audio exceeds the memory limit.")
     return np.frombuffer(pcm, dtype="<f4")
@@ -183,6 +239,7 @@ def _segments(items):
                                     text=caption)
 
 
+@_native_stdout_to_stderr()
 def _recognize(audio, result, settings, language, custom):
     try:
         if custom:
@@ -215,6 +272,8 @@ def _recognize(audio, result, settings, language, custom):
                 if samples is None:
                     result.duration_sec = result.media_duration_sec = number(getattr(info, "duration", None))
                 segments = list(_segments(items))
+    except _NoAudioTrackError:
+        return _no_audio(result)
     except Exception as exc:
         result.error = _asr_error(exc, result, settings)
         return result
@@ -254,10 +313,8 @@ def get_transcript(
             platform = result.platform = "local"
             prefer_subtitles = False
         else:
-            url = routed_url(_id_url(raw), settings=settings, http_client=http_client, resolver=resolver)
-            platform = result.platform = detect_platform(url)
-            video_id, canonical_url = _target(url, platform, settings, http_client, resolver)
-            result.id, result.canonical_url = video_id, canonical_url
+            _route(raw, result, settings, http_client, resolver, use_byo_cookie)
+            platform, video_id, canonical_url = result.platform, result.id, result.canonical_url
     except UrlGuardError as exc:
         result.error = ErrorInfo(
             code=exc.code, message=exc.message, hint=exc.hint or (ID_HINT if exc.code == "invalid_input" else None),
@@ -273,26 +330,34 @@ def get_transcript(
         return result
 
     if prefer_subtitles:
+        routing_ms = result.timings_ms["resolve_ms"]
         started = perf_counter()
+
+        def record_timings(target):
+            resolve_ms = result.timings_ms["resolve_ms"]
+            target.timings_ms["resolve_ms"] = resolve_ms
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            target.timings_ms["subtitles_ms"] = max(0, elapsed_ms - (resolve_ms - routing_ms))
+
         if platform == "youtube":
-            result = fetch_youtube_subtitles(
+            target = fetch_youtube_subtitles(
                 video_id, languages=languages, settings=settings, use_byo_cookie=use_byo_cookie, transcript_fetcher=transcript_fetcher,
                 ytdlp_extract=ytdlp_extract, subtitle_downloader=subtitle_downloader,
                 http_client=http_client, resolver=resolver,
             )
         elif platform == "bilibili":
-            result = fetch_bilibili_subtitles(
+            target = fetch_bilibili_subtitles(
                 canonical_url, languages=languages, settings=settings, use_byo_cookie=use_byo_cookie, ytdlp_extract=ytdlp_extract,
                 subtitle_downloader=subtitle_downloader, http_client=http_client, resolver=resolver,
             )
         elif platform == "x":
             if not use_byo_cookie and (ytdlp_extract is None or x_fetch_json is not None):
                 fx_result = fetch_x_subtitles(
-                    canonical_url, languages=languages, settings=settings, fetch_json=x_fetch_json,
+                    canonical_url, languages=languages, settings=settings, fetch_json=x_fetch_json, timing_result=result,
                     http_client=http_client, resolver=resolver, subtitle_downloader=subtitle_downloader,
                 )
                 if fx_result is not None and (fx_result.ok or (fx_result.error and fx_result.error.code == "ssrf_blocked")):
-                    fx_result.timings_ms["subtitles_ms"] = round((perf_counter() - started) * 1000)
+                    record_timings(fx_result)
                     return fx_result
                 if fx_result and fx_result.error:
                     result.warnings.extend(filter(None, [fx_result.error.message, fx_result.error.hint]))
@@ -315,10 +380,12 @@ def get_transcript(
                     result.error = access_error(exc, platform, settings)
                     return result
 
-            result = with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
+            target = with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
         else:
             result.warnings.append("The Douyin adapter does not expose public subtitle tracks.")
-        result.timings_ms["subtitles_ms"] = round((perf_counter() - started) * 1000)
+            target = result
+        record_timings(target)
+        result = target
         if result.ok or (result.error and result.error.code == "ssrf_blocked"):
             return result
         if not allow_local_asr and result.error and result.error.code != "no_transcript":
@@ -339,9 +406,16 @@ def get_transcript(
     if asr_transcriber is None:
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
         try:
-            from faster_whisper import WhisperModel  # noqa: F401 - fail before media download
+            with stage(result, "import_ms"), _native_stdout_to_stderr():
+                from faster_whisper import WhisperModel  # noqa: F401 - fail before media download
         except Exception as exc:
             result.error = _asr_error(exc, result, settings)
+            if local:
+                try:
+                    with stage(result, "decode_ms"), suppress(OSError, subprocess.SubprocessError):
+                        _decode_audio(local, settings, probe_only=True)
+                except _NoAudioTrackError:
+                    return _no_audio(result)
             return result
 
     preferred = next((tag.strip() for tag in languages or [] if tag.strip()), "")

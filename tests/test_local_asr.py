@@ -49,7 +49,7 @@ def test_gate_before_model(local, monkeypatch, peak, end):
     result = tr.get_transcript(local, allow_local_asr=True)
     assert not result.ok and result.error.code == "no_transcript"
     assert "contact_sheet" in result.error.hint and result.media_duration_sec == 1
-    assert set(result.timings_ms) == {"total_ms", "decode_ms", "vad_ms"}
+    assert set(result.timings_ms) == {"total_ms", "import_ms", "decode_ms", "vad_ms"}
     assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
 
 

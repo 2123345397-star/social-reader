@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from .._media_cache import cached_lookup, short_link
 from ..config import Settings
 from ..cookies import cookie_header_for, cookie_hint, with_cookie_access
 from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult
@@ -261,13 +262,8 @@ def resolve_douyin(
         url = validate_url(extract_url(url), resolve_dns=False)
         host = (urlsplit(url).hostname or "").removesuffix(".")
         if host == "v.douyin.com":
-            url = resolve_redirects(
-                url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
-                client=http_client, resolver=resolver, user_agent=settings.user_agent,
-                allow_fake_ip=settings.allow_fake_ip,
-                trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
-                proxy_url=settings.proxy_for("douyin"),
-            )
+            url = short_link(url, "douyin", settings, http_client, resolver, resolve_redirects, DOMAINS["douyin"],
+                          use_byo_cookie=use_byo_cookie)
             host = (urlsplit(url).hostname or "").removesuffix(".")
         if not any(matches_domain(host, domain) for domain in DOMAINS["douyin"]):
             return error("unsupported_domain", "The link did not lead to a Douyin post.")
@@ -320,9 +316,13 @@ def resolve_douyin(
             result.warnings.append(MOBILE_WARNING)
         return result
 
+    def resolve(cookie):
+        return cached_lookup("post", canonical_url, settings, "douyin", lambda: attempt(cookie),
+                             enabled=cookie is None and http_client is None and resolver is None)
+
     return with_cookie_access("douyin", settings, use_byo_cookie,
                               ResolveResult(ok=False, platform="douyin", id=post_id, canonical_url=canonical_url),
-                              attempt)
+                              resolve)
 
 
 def download_douyin_video(post: ResolveResult, directory: Path, settings: Settings,

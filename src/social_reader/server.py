@@ -2,7 +2,7 @@ import base64
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
@@ -123,10 +123,11 @@ def extract_keyframes(
     use_byo_cookie: bool = False,
     ocr: bool = False,
     ocr_languages: list[str] | None = None,
+    ocr_region: Literal["subtitle", "full"] = "subtitle",
 ) -> CallToolResult:
     """Sample 1–12 JPEG frames from a social video or local file.
 
-    Enable ocr for burned-in text using local Tesseract (ocr_languages e.g. zh, en).
+    Enable ocr for burned-in text using local Tesseract (ocr_languages e.g. zh, en). Use ocr_region="full" for slides.
     Defaults to contact_sheet=True (tiling all sampled frames into 1 single JPEG grid)
     to save vision tokens. Set contact_sheet=False for individual full-width frames,
     start_sec/end_sec to target a specific segment of a long video, or
@@ -139,7 +140,7 @@ def extract_keyframes(
         start_sec=start_sec,
         end_sec=end_sec,
         contact_sheet=contact_sheet,
-        **({"ocr": True, "ocr_languages": ocr_languages} if ocr else {}),
+        **({"ocr": True, "ocr_languages": ocr_languages, "ocr_region": ocr_region} if ocr else {}),
         output_dir=output_dir,
         use_byo_cookie=use_byo_cookie,
     )

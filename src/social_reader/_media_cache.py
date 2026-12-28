@@ -1,8 +1,10 @@
 """Bounded process-local reuse. Request directories own their links independently."""
 import hashlib
+import os
 import shutil
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +15,52 @@ from .url_guard import MEDIA_LIMIT
 _lock = Lock()
 _root: TemporaryDirectory | None = None
 _entries: dict[str, tuple[Path, float, float, float | None]] = {}
+_lookups = {}
+
+
+def _scope(settings, platform):
+    env = tuple(sorted((k, v) for k, v in os.environ.items()
+                       if (settings.trust_env_proxy and k.lower().endswith("_proxy"))
+                       or k in {"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"}))
+    return (platform, settings.proxy_for(platform), settings.trust_env_proxy, settings.allow_fake_ip,
+            settings.use_system_certs, settings.max_redirects, settings.user_agent,
+            settings.douyin_api_base_url, settings.douyin_api_token, env)
+
+
+def cached_lookup(kind, url, settings, platform, load, *, enabled=True):
+    """Public lookups only. Never share authenticated responses or mutable results."""
+    ttl = settings.media_cache_ttl_sec
+    if not ttl or not enabled:
+        return load()
+    key = hashlib.sha256(repr((kind, url, _scope(settings, platform))).encode()).digest()
+    with _lock:
+        if key in _lookups:
+            created, lifetime, value = _lookups[key]
+            if time.monotonic() - created < min(ttl, lifetime):
+                return deepcopy(value)
+            del _lookups[key]
+    value = load()
+    if isinstance(value, tuple):
+        if value[0] != 200 or not value[1]:
+            return value
+    elif not isinstance(value, str) and not value.ok:
+        return value
+    with _lock:
+        if len(_lookups) >= 64:
+            del _lookups[next(iter(_lookups))]
+        _lookups[key] = time.monotonic(), ttl, deepcopy(value)
+    return value
+
+
+def short_link(url, platform, settings, client, resolver, follow, domains=None, *, use_byo_cookie=False):
+    def load():
+        return follow(url, max_redirects=settings.max_redirects, timeout=settings.timeout_sec,
+                      client=client, resolver=resolver, user_agent=settings.user_agent, domains=domains,
+                      allow_fake_ip=settings.allow_fake_ip, trust_env_proxy=settings.trust_env_proxy,
+                      use_system_certs=settings.use_system_certs, proxy_url=settings.proxy_for(platform))
+
+    return cached_lookup("redirect", url, settings, platform, load,
+                         enabled=client is None and resolver is None and not use_byo_cookie)
 
 
 def timed(func):
@@ -70,6 +118,7 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
             source = Path(jar).expanduser().resolve()
             scope = f"{source}:{source.stat().st_mtime_ns}"
     if ttl:
+        scope = (_scope(settings, result.platform), scope)
         with _lock:
             _sweep(ttl)
             for candidate in (kind, "video") if kind != "video" else ("video",):
@@ -79,12 +128,17 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
                     local = directory / key
                     _link(path, local)
                     return local
-    with stage(result, "download_ms"):
-        downloaded = download()
-        if isinstance(downloaded, tuple):
-            path, kind = downloaded
-        else:
-            path = downloaded
+    before = result.timings_ms.get("resolve_ms", 0)
+    try:
+        with stage(result, "download_ms"):
+            downloaded = download()
+    finally:
+        elapsed = result.timings_ms.get("resolve_ms", 0) - before
+        result.timings_ms["download_ms"] = max(0, result.timings_ms["download_ms"] - elapsed)
+    if isinstance(downloaded, tuple):
+        path, kind = downloaded
+    else:
+        path = downloaded
     if not path or not ttl or result.auth_mode_used != initial_auth:
         return path
     size = path.stat().st_size

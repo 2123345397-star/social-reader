@@ -14,6 +14,8 @@ Use `social-reader` (MCP tools or `social-reader` CLI) in a **text-first, token-
 3. **`extract_keyframes` / `social-reader keyframes` only when visuals matter**: Defaults to `contact_sheet=true` (1 tiled JPEG grid, saving ~75–83% vision tokens). Use `start_sec`/`end_sec` on long videos. Keep one MCP process to reuse loaded Whisper models and temporary downloads (300 s TTL; `SOCIAL_READER_MEDIA_CACHE_TTL=0` disables caching).
 4. **`extract_audio` / `social-reader audio` for BGM / beat sync**: Defaults to compact summary (`estimated_bpm`, `beat_count`, `scene_cut_count`, `av_sync_ratio`, `pacing_summary`); set `include_events=true` / `--events` or `include_audio=true` (≤5 MB MP3) only when needed.
 
+CLI shortcut **`social-reader read URL --asr --keyframes-on-no-speech --ocr`** reuses downloads and returns one JSON object. OCR defaults to subtitles. Use `--ocr-region full` for slides.
+
 ## Errors & security boundaries
 
 - Relay actionable hints on `dns_error` (`SOCIAL_READER_TRUST_ENV_PROXY=1`), `tls_error` (`SOCIAL_READER_USE_SYSTEM_CERTS=1` / `SSL_CERT_FILE`, keep TLS verification on), `ssrf_blocked` (Fake-IP `198.18.0.0/15` only on trusted TUN/proxy VMs), `rate_limited`/`auth_required`, and `ffmpeg_unavailable`.

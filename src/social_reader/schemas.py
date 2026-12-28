@@ -98,6 +98,7 @@ class TranscriptResult(MediaResult):
 
 
 class KeyframeItem(BaseModel):
+    ocr_text: str | None = None
     index: int = Field(ge=1)
     timestamp_sec: float | None = None
     path: str
@@ -156,3 +157,11 @@ class AudioResult(MediaResult):
     auth_mode_used: Literal["no_login", "byo_cookie"] = "no_login"
     warnings: list[str] = Field(default_factory=list)
     error: ErrorInfo | None = None
+
+
+class ReadResult(BaseModel):
+    ok: bool
+    resolve: ResolveResult
+    transcript: TranscriptResult | None
+    keyframes: KeyframeResult | None
+    timings_ms: dict[str, int]
