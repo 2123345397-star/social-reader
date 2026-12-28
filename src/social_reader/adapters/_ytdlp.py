@@ -94,6 +94,12 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
                                      use_system_certs=settings.use_system_certs)
     causes = list(exception_chain(exc))
     reason = " ".join(str(cause) for cause in causes).lower()
+    if any(term in reason for term in ("exceeds the size limit", "larger than max-filesize", "exceeds the 256 mb")):
+        return ErrorInfo(
+            code="too_large",
+            message=f"{label} video exceeds the 256 MB download size limit.",
+            hint="Try a lower-resolution stream or a shorter clip.",
+        )
     statuses = {value for cause in causes for value in (getattr(cause, "status", None), getattr(cause, "code", None),
                                                         getattr(getattr(cause, "response", None), "status_code", None))
                 if isinstance(value, int)}

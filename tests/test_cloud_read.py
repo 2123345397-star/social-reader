@@ -219,7 +219,15 @@ def test_ocr_noise_and_preprocessing(tmp_path, monkeypatch, region):
         assert kwargs["env"]["OMP_THREAD_LIMIT"] == "1"
         if args[1] == "--list-langs":
             return NS(stdout=b"eng", stderr=b"")
-        text = b"I a E\n4A ll\n!! 4\nAB" if "crop" in filters[-1] else b"An English phrase"
+        if "crop" in filters[-1]:
+            text = b"I a E\n4A ll\n!! 4\nAB"
+        else:
+            text = (
+                "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+                "5\t1\t1\t1\t1\t1\t10\t10\t50\t20\t92\tAn\n"
+                "5\t1\t1\t1\t1\t2\t65\t10\t90\t20\t91\tEnglish\n"
+                "5\t1\t1\t1\t1\t3\t160\t10\t80\t20\t90\tphrase\n"
+            ).encode()
         return NS(stdout=text, stderr=b"", returncode=0)
 
     monkeypatch.setattr(ocr.subprocess, "run", run)
@@ -624,3 +632,69 @@ def test_display_title_strips_tco_and_skips_emoji_only_lines():
         media_urls=[{"type": "video", "url": URL}],
     )
     assert nasa.title is None and nasa.display_title == "NASA - x video - 2020-02-11"
+
+
+def test_ocr_no_fake_85_without_tsv_and_rejects_latin_gibberish(tmp_path, monkeypatch):
+    assert not ocr._meaningful("eS io")
+    assert not ocr._meaningful("Sic co Sao")
+    assert not ocr._meaningful("4 . ms p AAA NG")
+    assert ocr._meaningful("An English phrase")
+
+    frame = tmp_path / "f1.jpg"
+    frame.write_bytes(b"x" * 200)
+
+    def fake_run(args, **kwargs):
+        if args[0] == "ffmpeg":
+            Path(args[-1]).write_bytes(b"img")
+            return NS(stdout=b"", stderr=b"", returncode=0)
+        if args[1] == "--list-langs":
+            return NS(stdout=b"eng", stderr=b"", returncode=0)
+        assert "-c" in args and "tessedit_create_tsv=1" in args
+        return NS(stdout=b"An English phrase\n", stderr=b"read_params_file: Can't open tsv", returncode=0)
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    res = KeyframeResult()
+    meta = {}
+    ocr.read_frames([(1, 1.0, frame, None)], res, "test-ocr", ["en"], 5, "ffmpeg", "full", frame_meta=meta)
+    assert meta[1]["ocr_confidence"] is None and meta[1]["ocr_quality"] == "low"
+    assert res.ocr_quality == "low" and any("TSV" in w for w in res.warnings)
+
+
+def test_too_large_error_code_and_negative_cache(monkeypatch, tmp_path, capsys):
+    url = "https://x.com/i/status/20"
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="x", id="20", canonical_url=url))
+    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=None))
+    monkeypatch.setattr(keyframes, "_binary", lambda name, _: name)
+    dl_calls = [0]
+
+    def oversized(*args, **kwargs):
+        dl_calls[0] += 1
+        raise DownloadError("The video exceeds the size limit.")
+
+    monkeypatch.setattr(keyframes, "_download_video", oversized)
+    monkeypatch.setattr(keyframes, "resolve_x", lambda *a, **kw: ResolveResult(ok=False, platform="x"))
+    assert cli.main(["read", url, "--no-subtitles", "--asr", "--keyframes"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert dl_calls[0] == 1
+    assert data["transcript"]["error"]["code"] == "too_large"
+    assert data["keyframes"]["error"]["code"] == "too_large" and data["keyframes"]["media_cache_hit"] is True
+
+
+def test_guarded_media_download_retries_transient_500(tmp_path, monkeypatch):
+    monkeypatch.setattr(url_guard, "sleep", lambda _: None)
+    attempts = [0]
+
+    def respond(request):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            return httpx.Response(500)
+        return httpx.Response(200, content=b"ok-video")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        out = url_guard.guarded_public_media_download(
+            URL, tmp_path / "v.mp4",
+            timeout=5.0, max_redirects=2, headers={}, client=client, resolver=lambda _: ["8.8.8.8"],
+        )
+    assert attempts[0] == 2 and out.read_bytes() == b"ok-video"

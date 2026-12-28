@@ -16,6 +16,7 @@ _LANGS = {"zh": "chi_sim", "zh-hant": "chi_tra", "zh-tw": "chi_tra", "en": "eng"
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _VOWEL = re.compile(r"[aeiouy]", re.I)
 _HANDLE_OR_TAG = re.compile(r"^[@#][\w.-]{2,30}$")
+_WEIRD_CASE = re.compile(r"^[a-z][A-Z]")
 _ocr_sem_lock = Lock()
 _ocr_sem_limit = 2
 _ocr_sem = BoundedSemaphore(_ocr_sem_limit)
@@ -44,6 +45,17 @@ def _installed(executable, mtime, tessdata):
     return codes if codes or "(0):" in output else None
 
 
+@lru_cache(maxsize=8)
+def _tsv_capable(executable, mtime, tessdata) -> bool:
+    try:
+        probe = subprocess.run([executable, "--print-parameters"], shell=False, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=remaining(5), env=dict(os.environ, OMP_THREAD_LIMIT="1"), check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    output = ((probe.stdout or b"") + b"\n" + (probe.stderr or b"")).decode("utf-8", errors="replace")
+    return "tessedit_create_tsv" in output
+
+
 def _missing(codes):
     hints = ", ".join(f"tesseract-ocr-{c.replace('_', '-')} ({c}.traineddata)" for c in codes)
     return f"Missing Tesseract language data: {', '.join(codes)}. Install {hints} or inspect the contact sheet directly."
@@ -56,35 +68,44 @@ def _meaningful(line: str) -> bool:
     compact = stripped.replace(" ", "")
     cjk_count = len(_CJK.findall(stripped))
     non_alnum = sum(not (c.isalnum() or _CJK.match(c)) for c in compact)
-    if len(compact) > 0 and non_alnum / len(compact) > 0.45:
+    if len(compact) > 0 and non_alnum / len(compact) > 0.40:
         return False
     if cjk_count >= 2:
         return cjk_count * 2 >= len(compact) or sum(c.isalpha() for c in compact) * 2 >= len(compact)
     tokens = stripped.split()
     single_tokens = sum(1 for t in tokens if len(re.sub(r"[^\w]", "", t)) <= 1)
-    if len(tokens) >= 2 and single_tokens / len(tokens) > 0.6:
+    if len(tokens) >= 2 and single_tokens / len(tokens) > 0.5:
         return False
-    # Reject gibberish tokens mixing digits inside short letter clusters (e.g. "4A", "l1I").
+    # Reject gibberish mixing weird camelCase fragments (e.g. "eS io") or random short Latin shards ("Sic co Sao", "4 . ms p AAA NG").
+    if any(_WEIRD_CASE.search(t) for t in tokens):
+        return False
     alpha_words = re.findall(r"[A-Za-z]+", stripped)
     mixed_tokens = [t for t in tokens if any(c.isdigit() for c in t) and any(c.isalpha() for c in t) and len(t) <= 3]
     if mixed_tokens and len(mixed_tokens) >= len(alpha_words):
         return False
+    if len(tokens) >= 3:
+        short_or_punct = sum(1 for t in tokens if len(re.sub(r"[^A-Za-z]", "", t)) <= 2)
+        if short_or_punct / len(tokens) >= 0.5 and not any(len(w) >= 5 for w in alpha_words):
+            return False
+        if len(alpha_words) >= 3 and sum(len(w) for w in alpha_words) / len(alpha_words) <= 3.0 and not any(len(w) >= 4 for w in alpha_words):
+            return False
     letters = sum(c.isalpha() for c in stripped)
     if letters < 3 or letters * 2 < len(compact):
         return False
     words = re.findall(r"[^\W\d_]+", stripped)
-    coherent = [w for w in words if len(w) >= 3 and (_VOWEL.search(w) or w.isupper() and len(w) <= 6)]
+    coherent = [w for w in words if len(w) >= 3 and (_VOWEL.search(w) or (w.isupper() and len(w) <= 6))]
     short_ok = [w for w in words if len(w) == 2 and _VOWEL.search(w)]
     return bool(coherent) or len(short_ok) >= 2
 
 
-def _lines_detailed(output: str, size=None) -> tuple[list[tuple[str, float]], list[str], float]:
+def _lines_detailed(output: str, size=None) -> tuple[list[tuple[str, float | None]], list[str], float, bool]:
     rows = output.splitlines()
     if not rows or not rows[0].startswith("level\tpage_num\t"):
         raw = [" ".join(line.split()) for line in rows if line.strip()]
-        accepted = [(line, 85.0) for line in raw if _meaningful(line)]
+        # Never fabricate synthetic confidence (e.g. 85.0) when Tesseract did not return TSV.
+        accepted = [(line, None) for line in raw if _meaningful(line)]
         noise = 0.0 if not raw else (len(raw) - len(accepted)) / len(raw)
-        return accepted, raw, noise
+        return accepted, raw, noise, False
     lines: dict[tuple[str, ...], str] = {}
     scores: dict[tuple[str, ...], list[float]] = {}
     raw_lines: dict[tuple[str, ...], str] = {}
@@ -112,14 +133,14 @@ def _lines_detailed(output: str, size=None) -> tuple[list[tuple[str, float]], li
         prev = lines.get(key, "")
         space = " " if prev and not (_CJK.match(prev[-1]) or _CJK.match(word)) else ""
         lines[key] = prev + space + word
-    accepted: list[tuple[str, float]] = []
+    accepted: list[tuple[str, float | None]] = []
     for key, line in lines.items():
         avg_conf = sum(scores[key]) / len(scores[key])
         if avg_conf >= 60.0 and _meaningful(line):
             accepted.append((line, avg_conf))
     raw_list = list(raw_lines.values())
     noise = 0.0 if not raw_list else max(0.0, (len(raw_list) - len(accepted)) / len(raw_list))
-    return accepted, raw_list, noise
+    return accepted, raw_list, noise, True
 
 
 def _lines(output, size=None):
@@ -187,49 +208,55 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
         try:
             with sem:
                 completed = subprocess.run(
-                    [executable, str(frame.resolve()), "stdout", "-l", "+".join(codes), "--psm", "6", "tsv"],
+                    [executable, str(frame.resolve()), "stdout", "-l", "+".join(codes),
+                     "--psm", "6", "-c", "tessedit_create_tsv=1"],
                     shell=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=remaining(timeout),
                     env=dict(os.environ, OMP_THREAD_LIMIT="1"),
                 )
             err = (completed.stderr or b"").decode("utf-8", errors="replace").lower()
             if any(msg in err for msg in ("error opening data file", "failed loading language",
                                           "could not load any languages", "couldn't load any languages")):
-                return None, [], 0.0, mode, _missing([c for c in codes if c in err] or codes)
+                return None, [], 0.0, False, mode, _missing([c for c in codes if c in err] or codes)
             if not completed.returncode:
-                accepted, raw, noise = _lines_detailed(
+                accepted, raw, noise, has_tsv = _lines_detailed(
                     completed.stdout.decode("utf-8", errors="replace"),
                     _jpeg_size(frame) if frame.is_file() else None,
                 )
-                return accepted, raw, noise, mode, None
+                warn = None
+                if not has_tsv and (accepted or "read_params_file" in err or "can't open tsv" in err):
+                    warn = "Tesseract did not emit TSV confidence data; OCR confidence is unavailable."
+                return accepted, raw, noise, has_tsv, mode, warn
         except (OSError, subprocess.CalledProcessError):
             pass
-        return [], [], 0.0, mode, "OCR failed. Check Tesseract language data or read the contact sheet directly."
+        return [], [], 0.0, False, mode, "OCR failed. Check Tesseract language data or read the contact sheet directly."
 
     def read(frame):
-        accepted, raw, noise, used_mode, warning = recognize(frame, "subtitle" if region == "auto" else region)
-        if region == "auto" and not accepted and not warning:
+        accepted, raw, noise, has_tsv, used_mode, warning = recognize(frame, "subtitle" if region == "auto" else region)
+        if region == "auto" and not accepted and (not warning or "TSV" in warning):
             return recognize(frame, "full")
-        return accepted, raw, noise, used_mode, warning
+        return accepted, raw, noise, has_tsv, used_mode, warning
 
-    per_frame: list[tuple[int, float | None, list[tuple[str, float]], list[str], float, str]] = []
+    per_frame: list[tuple[int, float | None, list[tuple[str, float | None]], list[str], float, bool, str]] = []
     successful = 0
+    any_tsv = False
     workers = max(1, min(max_workers, len(frames) or 1, os.cpu_count() or 2))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = [pool.submit(copy_context().run, read, frame[2]) for frame in frames]
         for (index, timestamp, _, _), job in zip(frames, jobs):
-            accepted, raw, noise, used_mode, warning = job.result()
-            successful += not warning
+            accepted, raw, noise, has_tsv, used_mode, warning = job.result()
+            successful += (warning is None or "TSV" in warning)
+            any_tsv = any_tsv or has_tsv
             if warning and warning not in result.warnings:
                 result.warnings.append(warning)
             if accepted is None:
                 return {}
-            per_frame.append((index, timestamp, accepted, raw, noise, used_mode))
+            per_frame.append((index, timestamp, accepted, raw, noise, has_tsv, used_mode))
 
     # Cross-frame static watermark / handle filtering (when >= 3 frames).
     watermarks: set[str] = set()
     if len(per_frame) >= 3:
         counts = Counter(
-            line for _, _, accepted, _, _, _ in per_frame
+            line for _, _, accepted, _, _, _, _ in per_frame
             for line in dict.fromkeys(text for text, _ in accepted)
         )
         threshold = max(3, int(len(per_frame) * 0.6))
@@ -239,7 +266,7 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
     all_confs: list[float] = []
     noisy_frames = 0
     total_noise = 0.0
-    for index, timestamp, accepted, raw, noise, used_mode in per_frame:
+    for index, timestamp, accepted, raw, noise, has_tsv, used_mode in per_frame:
         if debug and raw:
             prefix = "" if timestamp is None else "[%02d:%02d] " % divmod(int(timestamp), 60)
             raw_all.append(prefix + " | ".join(raw))
@@ -251,20 +278,24 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
             if t not in seen_line:
                 seen_line.add(t)
                 deduped_lines.append(t)
-                deduped_confs.append(c)
+                if c is not None:
+                    deduped_confs.append(c)
         avg_conf = round(sum(deduped_confs) / len(deduped_confs), 1) if deduped_confs else None
         if deduped_confs:
             all_confs.extend(deduped_confs)
         total_noise += noise
         has_raw_noise = bool(raw) and not deduped_lines
-        if has_raw_noise or (deduped_lines and (avg_conf or 0) < 65.0):
+        if has_raw_noise or (deduped_lines and avg_conf is not None and avg_conf < 65.0):
             noisy_frames += 1
         frame_chars = sum(len(t) for t in deduped_lines)
         if not deduped_lines:
             f_quality = "noisy" if has_raw_noise else "none"
-        elif (avg_conf or 0) >= 75.0 and frame_chars >= 4 and noise < 0.5:
+        elif avg_conf is None:
+            # Without real TSV confidence, never mark a frame as high quality.
+            f_quality = "low"
+        elif avg_conf >= 75.0 and frame_chars >= 4 and noise < 0.5:
             f_quality = "high"
-        elif (avg_conf or 0) >= 65.0 and frame_chars >= 3:
+        elif avg_conf >= 65.0 and frame_chars >= 3:
             f_quality = "medium"
         else:
             f_quality = "low"
@@ -287,10 +318,12 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
     if successful:
         readable = sum(bool(value) for value in texts.values())
         total_chars = sum(len(v or "") for v in texts.values())
-        overall_conf = sum(all_confs) / len(all_confs) if all_confs else 0.0
+        overall_conf = sum(all_confs) / len(all_confs) if all_confs else None
         mean_noise = total_noise / len(per_frame) if per_frame else 0.0
         if not readable:
             result.ocr_quality = "none"
+        elif overall_conf is None:
+            result.ocr_quality = "low"
         elif readable * 2 >= len(frames) and total_chars >= 6 and overall_conf >= 75.0 and mean_noise < 0.5:
             result.ocr_quality = "high"
         elif overall_conf >= 68.0 and total_chars >= 4 and mean_noise < 0.65:

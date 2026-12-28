@@ -112,7 +112,7 @@ def test_ocr_before_composition(tmp_path, monkeypatch, available):
         assert kw["shell"] is False
         if args[1] == "--list-langs":
             return NS(stdout=b"chi_sim\neng", stderr=b"")
-        assert args[4:] == ["chi_sim+eng", "--psm", "6", "tsv"]
+        assert args[4:] == ["chi_sim+eng", "--psm", "6", "-c", "tessedit_create_tsv=1"]
         assert Path(args[1]).read_bytes() == JPEG
         seen.append(args[1])
         return NS(stdout=b"Repeated title\n" if "frame-01" in args[1] else b"Repeated title!\nNew", stderr=b"", returncode=0)

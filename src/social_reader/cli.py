@@ -20,7 +20,7 @@ from ._deadline import budget, operation, progress, remaining, timeout_error
 from ._media_cache import remember_lookup
 from .config import CA_ENV, Settings
 from .keyframes import _binary, extract_keyframes
-from .ocr import _installed
+from .ocr import _installed, _tsv_capable
 from .schemas import AudioResult, ErrorInfo, KeyframeResult, ReadResult, ResolveResult, TranscriptResult, output_payload
 from .transcript import _disable_asr_telemetry, _native_stdout_to_stderr, get_transcript
 from .url_guard import UrlGuardError, classify_network_error
@@ -155,11 +155,15 @@ def _doctor(settings):
     tess = tools["tesseract"]
     path = tess["path"]
     try:
-        langs = _installed(path, os.stat(path).st_mtime_ns, os.getenv("TESSDATA_PREFIX")) if path else None
+        mtime = os.stat(path).st_mtime_ns if path else None
+        langs = _installed(path, mtime, os.getenv("TESSDATA_PREFIX")) if path else None
+        tsv_ok = _tsv_capable(path, mtime, os.getenv("TESSDATA_PREFIX")) if path else False
     except (OSError, subprocess.TimeoutExpired):
         langs = None
+        tsv_ok = False
     tess["languages"] = sorted(langs or [])
     tess["language_probe_ok"] = langs is not None
+    tess["tsv_supported"] = tsv_ok
     _disable_asr_telemetry()
     packages = {}
     for name in ("faster_whisper", "numpy", "onnxruntime", "socksio"):

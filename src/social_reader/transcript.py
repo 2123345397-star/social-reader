@@ -378,11 +378,15 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                     "rtf": round((t_ms / 1000.0) / dur, 3) if dur and dur > 0 else None,
                     "avg_logprob": avg_lp,
                     "avg_no_speech_prob": avg_nsp,
+                    "model_confidence": quality,
                     "quality": quality,
+                    "confidence_note": "avg_logprob reflects internal model confidence, not transcription accuracy.",
+                    **({"model_hint": "tiny model prioritizes speed and may misrecognize domain terms; use --asr-model base or small for higher accuracy."}
+                       if settings.asr_model == "tiny" else {}),
                 }
                 if quality == "low":
                     result.warnings.append(
-                        f"Local ASR confidence is low (model={settings.asr_model}, avg_logprob={avg_lp}); "
+                        f"Local ASR model confidence is low (model={settings.asr_model}, avg_logprob={avg_lp}); "
                         "consider --asr-model base/small or cross-checking on-screen OCR."
                     )
     except _NoAudioTrackError:

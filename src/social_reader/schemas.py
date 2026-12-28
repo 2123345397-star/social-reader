@@ -25,6 +25,7 @@ ErrorCode = Literal[
     "no_transcript",
     "asr_unavailable",
     "ffmpeg_unavailable",
+    "too_large",
 ]
 
 

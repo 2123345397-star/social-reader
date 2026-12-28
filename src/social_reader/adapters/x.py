@@ -171,18 +171,29 @@ def _collect_media(tweet: dict, by_url: dict[str, MediaItem]) -> None:
             }.get(text(item.get("type")), kind)
             duration = number(item.get("duration"))
             duration_ms = number(item.get("duration_ms"))
+            dur_val = duration if duration is not None else (duration_ms / 1000 if duration_ms is not None else None)
+            cover = http_url(item.get("thumbnail_url") or item.get("thumbnail"))
+            alt = text(item.get("altText") or item.get("alt_text"))
             by_url[url] = MediaItem(
                 type=media_type,
                 url=url,
-                cover_url=http_url(item.get("thumbnail_url") or item.get("thumbnail")),
-                alt_text=text(item.get("altText") or item.get("alt_text")),
+                cover_url=cover,
+                alt_text=alt,
                 width=integer(item.get("width")),
                 height=integer(item.get("height")),
                 duration_source="metadata" if duration is not None or duration_ms is not None else None,
-                duration_sec=duration if duration is not None else (
-                    duration_ms / 1000 if duration_ms is not None else None
-                ),
+                duration_sec=dur_val,
             )
+            if media_type == "video":
+                mp4s = [
+                    record(v) for v in items(item.get("variants"))
+                    if http_url(record(v).get("url")) and "mp4" in (text(record(v).get("content_type")) or "mp4").lower()
+                ]
+                for v in sorted(mp4s, key=lambda v: integer(v.get("bitrate") or v.get("bit_rate")) or 0, reverse=True):
+                    v_url = http_url(v.get("url"))
+                    if v_url and v_url not in by_url:
+                        by_url[v_url] = MediaItem(type="video", url=v_url, cover_url=cover, duration_sec=dur_val,
+                                                  duration_source="metadata" if dur_val is not None else None)
     article = record(tweet.get("article"))
     if article:
         for entity in [record(article.get("cover_media")), *items(article.get("media_entities"))]:
@@ -451,13 +462,24 @@ def download_x_video(
     post: ResolveResult, directory: Path, settings: Settings,
     client: httpx.Client | None, resolver: Resolver | None,
 ) -> Path:
-    for media in post.media_urls:
-        if media.type == "video":
+    videos = [media for media in post.media_urls if media.type == "video"]
+    if not videos:
+        raise UrlGuardError("not_found", "The X post has no direct video stream.")
+    last_too_large: UrlGuardError | None = None
+    for idx, media in enumerate(videos):
+        target = directory / ("video.mp4" if idx == 0 else f"video-{idx}.mp4")
+        try:
             return guarded_public_media_download(
-                media.url, directory / "video.mp4", timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
+                media.url, target, timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
                 headers={"User-Agent": settings.user_agent, "Referer": "https://x.com/"},
                 client=client, resolver=resolver, allow_fake_ip=settings.allow_fake_ip,
                 trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
                 proxy_url=settings.proxy_for("x"),
             )
-    raise UrlGuardError("not_found", "The X post has no direct video stream.")
+        except UrlGuardError as exc:
+            if exc.code == "too_large" and idx < len(videos) - 1:
+                last_too_large = exc
+                continue
+            raise
+    assert last_too_large is not None
+    raise last_too_large

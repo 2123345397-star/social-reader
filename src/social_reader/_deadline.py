@@ -3,7 +3,7 @@ import sys
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from threading import Thread
+from threading import BoundedSemaphore, Event, Thread
 from time import perf_counter
 
 from .schemas import ErrorInfo
@@ -11,6 +11,10 @@ from .schemas import ErrorInfo
 HINT = "Increase --timeout for slow requests or --total-timeout for the entire command."
 current = ContextVar("deadline", default=None)
 stage_name = ContextVar("stage", default=None)
+cancel_event: ContextVar[Event | None] = ContextVar("cancel_event", default=None)
+
+_ISOLATED_MAX = 8
+_isolated_sem = BoundedSemaphore(_ISOLATED_MAX)
 
 
 class Deadline:
@@ -20,11 +24,17 @@ class Deadline:
         self.last_bytes = self.last_update = 0
 
     def expired(self):
-        return perf_counter() >= self.expires_at
+        ev = cancel_event.get()
+        return bool(ev and ev.is_set()) or perf_counter() >= self.expires_at
 
     def remaining(self, stage_cap=float("inf")):
         from .url_guard import UrlGuardError
 
+        ev = cancel_event.get()
+        if ev and ev.is_set():
+            stage = stage_name.get()
+            err = timeout_error(stage)
+            raise UrlGuardError(err.code, err.message, err.hint, stage=stage)
         rem = min(stage_cap, self.expires_at - perf_counter())
         if rem <= 0:
             stage = stage_name.get()
@@ -76,21 +86,33 @@ def operation(name, *, check_after=True):
 
 
 def run_with_timeout(func, seconds: float, stage: str):
-    """Run a potentially blocking call with a hard wall-clock cap inside a child budget."""
+    """Run a potentially blocking call with a hard wall-clock cap, bounded worker slots, and cooperative cancel signal."""
+    from .url_guard import UrlGuardError
+
     cap = min(seconds, remaining())
     if cap <= 0:
         err = timeout_error(stage)
-        from .url_guard import UrlGuardError
         raise UrlGuardError(err.code, err.message, err.hint, stage=stage)
+    if not _isolated_sem.acquire(timeout=min(cap, 2.0)):
+        err = timeout_error(stage, has_remaining_budget=remaining() > 1.0)
+        raise UrlGuardError(err.code, f"{err.message} (isolated worker pool saturated)", err.hint, stage=stage)
+
     future: Future = Future()
+    cancelled = Event()
 
     def target():
+        tok = cancel_event.set(cancelled)
         try:
             with budget(cap), operation(stage, check_after=False):
-                future.set_result(func())
+                res = func()
+                if not future.done():
+                    future.set_result(res)
         except BaseException as exc:
             if not future.done():
                 future.set_exception(exc)
+        finally:
+            cancel_event.reset(tok)
+            _isolated_sem.release()
 
     ctx = copy_context()
     thread = Thread(target=ctx.run, args=(target,), daemon=True, name=f"sr-{stage}")
@@ -98,7 +120,7 @@ def run_with_timeout(func, seconds: float, stage: str):
     try:
         return future.result(timeout=cap)
     except FutureTimeoutError:
-        from .url_guard import UrlGuardError
+        cancelled.set()
         err = timeout_error(stage, has_remaining_budget=remaining() > 1.0)
         raise UrlGuardError(err.code, err.message, err.hint, stage=stage) from None
 

@@ -2,6 +2,17 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.8] - 2026-12-28
+
+### Fixed
+- **OCR real TSV output & zero synthetic `85.0` confidence (`ocr.py`, `cli.py`)**: Replaced Tesseract's `configs/tsv` dependency (`tsv` arg) with explicit `-c tessedit_create_tsv=1`, validated TSV headers and `stderr`, deleted the fallback that fabricated `85.0` confidence on plain-text output (returning `ocr_confidence=None` and capping quality at `low` when TSV is absent), added random short-Latin / mixed-case / symbol-shard penalties to reject gibberish like `eS io` / `Sic co Sao` / `4 . ms p AAA NG`, and added `tesseract.tsv_supported` to `social-reader doctor`.
+- **`too_large` error code, bounded negative caching & X lower-bitrate MP4 fallback (`schemas.py`, `url_guard.py`, `adapters/_ytdlp.py`, `keyframes.py`, `_media_cache.py`, `adapters/x.py`)**: Added `ErrorCode="too_large"` for videos exceeding the 256 MB cap (instead of `upstream_error` / "Check connectivity"), cached `too_large` and per-stream-kind YouTube access denials (`HTTP 403`/`429`) for up to 60s within a process to avoid wasted duplicate downloads (without blocking distinct video/audio streams), and preserved lower-bitrate X MP4 variants as automatic fallbacks when a 4K variant hits `too_large`.
+- **Bounded isolated timeout concurrency & cooperative cancel signal (`_deadline.py`)**: Added a bounded worker semaphore (`max 8`) and `cancel_event` `ContextVar` to `run_with_timeout` so long-running MCP servers cannot accumulate unbounded hung threads and cooperative loops abort immediately on timeout.
+- **Douyin / CDN HTTP 5xx download retry (`url_guard.py`)**: Added up to 2 budget-bounded backoff retries on transient HTTP `500`/`502`/`503`/`504` responses during guarded public media downloads.
+
+### Changed
+- **ASR confidence semantics (`transcript.py`)**: Added `model_confidence`, `confidence_note` (clarifying `avg_logprob` reflects internal model confidence rather than transcription accuracy), and `model_hint` when using `tiny` to recommend `base`/`small` for domain terminology.
+
 ## [0.2.7] - 2026-12-28
 
 ### Fixed

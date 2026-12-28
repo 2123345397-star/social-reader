@@ -416,42 +416,65 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
                                   client: httpx.Client | None = None, allow_fake_ip: bool = False,
                                   trust_env_proxy: bool = False, use_system_certs: bool = False,
                                   proxy_url: str | None = None) -> Path:
-    """Download a media URL supplied by the Douyin adapter, including rotating CDN hosts."""
+    """Download a media URL supplied by the Douyin/X adapter, including rotating CDN hosts."""
     media_headers = {k: v for k, v in headers.items() if k.lower() in {"user-agent", "referer"}}
-    try:
-        for hop in range(max_redirects + 1):
-            # Only the platform page is allowlisted. CDN hosts still pass all public URL and DNS checks.
-            host = (urlsplit(url).hostname or "").removesuffix(".")
-            with guarded_stream("GET", url, domains=(host,), timeout=timeout, resolver=resolver, client=client,
-                                pin_client=True, allow_fake_ip=allow_fake_ip, allow_https_cdn_ports=True,
-                                trust_env_proxy=trust_env_proxy, proxy_domains=MEDIA_PROXY_DOMAINS,
-                                use_system_certs=use_system_certs, proxy_url=proxy_url,
-                                headers={**media_headers, "Accept-Encoding": "identity"}) as response:
-                if response.status_code in REDIRECT_STATUSES:
-                    if hop == max_redirects:
-                        raise UrlGuardError("redirect_limit", "The media exceeded the redirect limit.")
-                    if not (location := response.headers.get("Location")):
-                        raise UrlGuardError("upstream_error", "The media redirect has no location.")
-                    url = urljoin(url, location)
+    max_attempts = 3 if client is None else 2
+    for attempt in range(max_attempts):
+        cur_url = url
+        try:
+            for hop in range(max_redirects + 1):
+                # Only the platform page is allowlisted. CDN hosts still pass all public URL and DNS checks.
+                host = (urlsplit(cur_url).hostname or "").removesuffix(".")
+                with guarded_stream("GET", cur_url, domains=(host,), timeout=timeout, resolver=resolver, client=client,
+                                    pin_client=True, allow_fake_ip=allow_fake_ip, allow_https_cdn_ports=True,
+                                    trust_env_proxy=trust_env_proxy, proxy_domains=MEDIA_PROXY_DOMAINS,
+                                    use_system_certs=use_system_certs, proxy_url=proxy_url,
+                                    headers={**media_headers, "Accept-Encoding": "identity"}) as response:
+                    if response.status_code in REDIRECT_STATUSES:
+                        if hop == max_redirects:
+                            raise UrlGuardError("redirect_limit", "The media exceeded the redirect limit.")
+                        if not (location := response.headers.get("Location")):
+                            raise UrlGuardError("upstream_error", "The media redirect has no location.")
+                        cur_url = urljoin(cur_url, location)
+                        continue
+                    if response.status_code in {500, 502, 503, 504} and attempt < max_attempts - 1:
+                        delay = (0.4, 1.0)[min(attempt, 1)]
+                        if remaining(timeout) > delay + 0.5:
+                            sleep(delay)
+                            break
+                    response.raise_for_status()
+                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise UrlGuardError("upstream_error", "The media response used an unexpected encoding.")
+                    if int(response.headers.get("Content-Length", 0)) > MEDIA_LIMIT:
+                        raise UrlGuardError("too_large", "The video exceeds the 256 MB download limit.",
+                                            "Try a lower-resolution stream or a shorter video.")
+                    if destination.exists():
+                        destination.unlink(missing_ok=True)
+                    with destination.open("xb") as stream:
+                        for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                            if stream.tell() + len(chunk) > MEDIA_LIMIT:
+                                raise UrlGuardError("too_large", "The video exceeds the 256 MB download limit.",
+                                                    "Try a lower-resolution stream or a shorter video.")
+                            stream.write(chunk)
+                            downloaded(stream.tell())
+                    return destination
+        except UrlGuardError:
+            destination.unlink(missing_ok=True)
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            destination.unlink(missing_ok=True)
+            if attempt < max_attempts - 1 and _is_transient(exc):
+                delay = (0.4, 1.0)[min(attempt, 1)]
+                if remaining(timeout) > delay + 0.5:
+                    sleep(delay)
                     continue
-                response.raise_for_status()
-                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                    raise UrlGuardError("upstream_error", "The media response used an unexpected encoding.")
-                if int(response.headers.get("Content-Length", 0)) > MEDIA_LIMIT:
-                    raise UrlGuardError("upstream_error", "The video exceeds the 256 MB download limit.")
-                with destination.open("xb") as stream:
-                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
-                        if stream.tell() + len(chunk) > MEDIA_LIMIT:
-                            raise UrlGuardError("upstream_error", "The video exceeds the 256 MB download limit.")
-                        stream.write(chunk)
-                        downloaded(stream.tell())
-                return destination
-    except (httpx.HTTPError, OSError) as exc:
-        err = classify_network_error(exc, label="video download", trust_env_proxy=trust_env_proxy,
-                                     use_system_certs=use_system_certs)
-        raise UrlGuardError(err.code, err.message, err.hint) from None
-    except (httpx.InvalidURL, ValueError):
-        raise UrlGuardError("upstream_error", "Could not download the resolved video.") from None
+            err = classify_network_error(exc, label="video download", trust_env_proxy=trust_env_proxy,
+                                         use_system_certs=use_system_certs)
+            raise UrlGuardError(err.code, err.message, err.hint) from None
+        except (httpx.InvalidURL, ValueError):
+            destination.unlink(missing_ok=True)
+            raise UrlGuardError("upstream_error", "Could not download the resolved video.") from None
+    raise UrlGuardError("upstream_error", "Could not download the resolved video.")
 
 
 IMAGE_LIMIT = 4 * 1024 * 1024

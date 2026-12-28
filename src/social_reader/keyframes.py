@@ -14,7 +14,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from ._deadline import downloaded, remaining
-from ._media_cache import cached_media, has_cached_lookup, peek_lookup, stage as measure, timed
+from ._media_cache import cached_media, has_cached_lookup, peek_lookup, remember_lookup, stage as measure, timed
 from .adapters._fields import number
 from .adapters._ytdlp import access_error, options
 from .adapters.bilibili import retry_bv
@@ -69,19 +69,27 @@ def _download_video(url: str, directory: Path, opts: dict, result, factory=None)
     with (factory or YoutubeDL)(opts | {"progress_hooks": [check_size], "outtmpl": str(directory / "video.%(ext)s")}) as ydl:
         info = ydl.extract_info(url, download=True)
         if info:
+            size_est = info.get("filesize") or info.get("filesize_approx") or 0
+            if isinstance(size_est, (int, float)) and size_est > MEDIA_LIMIT:
+                raise DownloadError("The video exceeds the size limit.")
             path = Path(ydl.prepare_filename(info))
-            if path.resolve().parent == directory.resolve() and path.is_file() and 0 < path.stat().st_size <= MEDIA_LIMIT:
-                if (duration := number(info.get("duration"))) is not None:
-                    result.metadata_duration_sec = duration
-                probed = _probe_stream_kind(path)
-                if probed:
-                    kind = probed
-                else:
-                    vcodec, acodec = info.get("vcodec"), info.get("acodec")
-                    kind = "frames" if acodec == "none" and vcodec != "none" else (
-                        "audio" if vcodec == "none" and acodec != "none" else "video"
-                    )
-                return path, kind
+            if path.resolve().parent == directory.resolve() and path.is_file():
+                if path.stat().st_size > MEDIA_LIMIT:
+                    raise DownloadError("The video exceeds the size limit.")
+                if path.stat().st_size > 0:
+                    if (duration := number(info.get("duration"))) is not None:
+                        result.metadata_duration_sec = duration
+                    probed = _probe_stream_kind(path)
+                    if probed:
+                        kind = probed
+                    else:
+                        vcodec, acodec = info.get("vcodec"), info.get("acodec")
+                        kind = "frames" if acodec == "none" and vcodec != "none" else (
+                            "audio" if vcodec == "none" and acodec != "none" else "video"
+                        )
+                    return path, kind
+            if opts.get("max_filesize") and not path.is_file():
+                raise DownloadError("The video exceeds the size limit.")
     raise OSError("No video within the size limit was downloaded.")
 
 
@@ -139,9 +147,21 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                     result.error = error
                     return None
 
-            path = cached_media(result, settings, tmp, kind, download,
-                                enabled=downloader is None and client is None and resolver is None
-                                and x_fetch_json is None)
+            cache_enabled = downloader is None and client is None and resolver is None and x_fetch_json is None and cookie is None
+            if cache_enabled and url:
+                cached_err = (peek_lookup("neg_fail", f"{url}\0too_large", settings, platform)
+                              or peek_lookup("neg_fail", f"{url}\0{kind}", settings, platform))
+                if cached_err is not None:
+                    result.error = cached_err
+                    result.media_cache_hit = True
+                    result.download_count = 0
+                    return result
+            path = cached_media(result, settings, tmp, kind, download, enabled=cache_enabled or cookie is not None and downloader is None and client is None and resolver is None and x_fetch_json is None)
+            if not path and cache_enabled and url and result.error:
+                if result.error.code == "too_large":
+                    remember_lookup("neg_fail", f"{url}\0too_large", settings, platform, result.error, max_ttl=60.0)
+                elif platform == "youtube" and result.error.code in {"auth_required", "rate_limited"}:
+                    remember_lookup("neg_fail", f"{url}\0{kind}", settings, platform, result.error, max_ttl=60.0)
             return process(path) if path else result
 
     final = with_cookie_access(platform, settings, use_cookie, result, attempt)

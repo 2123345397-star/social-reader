@@ -53,10 +53,12 @@ def has_cached_lookup(kind, url, settings, platform) -> bool:
     return peek_lookup(kind, url, settings, platform) is not None
 
 
-def remember_lookup(kind, url, settings, platform, value):
+def remember_lookup(kind, url, settings, platform, value, *, max_ttl: float | None = None):
     ttl = settings.media_cache_ttl_sec
     if not ttl or value is None:
         return
+    if max_ttl is not None:
+        ttl = min(ttl, max_ttl)
     key = _lookup_key(kind, url, settings, platform)
     with _lock:
         if len(_lookups) >= 64:
