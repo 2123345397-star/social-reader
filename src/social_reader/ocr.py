@@ -16,6 +16,10 @@ _LANGS = {"zh": "chi_sim", "zh-hant": "chi_tra", "zh-tw": "chi_tra", "en": "eng"
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _VOWEL = re.compile(r"[aeiouy]", re.I)
 _HANDLE_OR_TAG = re.compile(r"^[@#][\w.-]{2,30}$")
+_CORNER_WATERMARK_RE = re.compile(
+    r"^(?:[@#][\w.-]{1,30}|(?:抖音号?|tiktok|小红书|bilibili|b站)[:：]?\S*|[0-9]{5,18}|id[:：]?\w+)$",
+    re.I,
+)
 _TINY_WEIRD_CASE = re.compile(r"^[a-z][A-Z]$")
 _ocr_sem_lock = Lock()
 _ocr_sem_limit = 2
@@ -130,9 +134,15 @@ def _lines_detailed(output: str, size=None) -> tuple[list[tuple[str, float | Non
             if not (45 if word.isdecimal() else 55) <= confidence <= 100 or not any(c.isalnum() for c in word):
                 continue
             x, y, w, h = map(int, fields[6:10])
-            if size and h < size[1] * .025 and (x + w < size[0] * .2 or x > size[0] * .8) and (
-                    y + h < size[1] * .15 or y > size[1] * .85):
-                continue
+            if size:
+                in_corner = (x + w < size[0] * .22 or x > size[0] * .75) and (
+                    y + h < size[1] * .15 or y > size[1] * .80
+                )
+                in_bottom_right_id = x > size[0] * .70 and y > size[1] * .78
+                if in_corner and h < size[1] * .025:
+                    continue
+                if (in_corner or in_bottom_right_id) and _CORNER_WATERMARK_RE.fullmatch(word):
+                    continue
         except ValueError:
             continue
         conf_pass_words += 1
@@ -246,28 +256,28 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
     def read(frame):
         first = recognize(frame, "subtitle" if region == "auto" else region, "6")
         if region != "auto" or first[0] is None or (first[8] and "TSV" not in first[8]):
-            return first
+            return (*first, region == "full")
         # In auto mode, always scan full frame (PSM 6) so upper-half titles are never missed when bottom captions exist.
         full = recognize(frame, "full", "6")
         if full[0] is None:
-            return full
+            return (*full, True)
         if full[0]:
             if not first[0]:
-                return full
+                return (*full, True)
             # Merge any subtitle-only lines missing from full frame, keeping full-frame order (top titles first).
             merged = list(full[0])
             for line, conf in first[0]:
-                if not any(SequenceMatcher(None, line, existing).ratio() >= 0.92 for existing, _ in merged):
+                if not any(SequenceMatcher(None, line, existing).ratio() >= 0.86 for existing, _ in merged):
                     merged.append((line, conf))
             return (merged, full[1] or first[1], full[2], full[3] or first[3],
-                    full[4], full[5], full[6], "full", full[8] or first[8])
+                    full[4], full[5], full[6], "full", full[8] or first[8], True)
         if first[0]:
-            return first
+            return (*first, True)
         narrow = recognize(frame, "subtitle_narrow", "7")
         if narrow[0]:
-            return narrow
+            return (*narrow, True)
         sparse = recognize(frame, "full", "11")
-        return sparse if sparse[0] else full
+        return (*(sparse if sparse[0] else full), True)
 
     per_frame = []
     successful = 0
@@ -275,16 +285,25 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
     conf_pass_tsv_words = 0
     accepted_tsv_words = 0
     used_modes: set[str] = set()
+    attempted_full_count = 0
+    final_full_count = 0
+    final_sub_count = 0
     workers = max(1, min(max_workers, len(frames) or 1, os.cpu_count() or 2))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = [pool.submit(copy_context().run, read, frame[2]) for frame in frames]
         for (index, timestamp, _, _), job in zip(frames, jobs):
-            accepted, raw, noise, has_tsv, tot_w, conf_w, acc_w, used_mode, warning = job.result()
+            accepted, raw, noise, has_tsv, tot_w, conf_w, acc_w, used_mode, warning, attempted_full = job.result()
             successful += (warning is None or "TSV" in warning)
             total_tsv_words += tot_w
             conf_pass_tsv_words += conf_w
             accepted_tsv_words += acc_w
             used_modes.add(used_mode)
+            if attempted_full:
+                attempted_full_count += 1
+            if used_mode == "full":
+                final_full_count += 1
+            elif used_mode in {"subtitle", "subtitle_narrow"}:
+                final_sub_count += 1
             if warning and warning not in result.warnings:
                 result.warnings.append(warning)
             if accepted is None:
@@ -346,8 +365,14 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
                 "ocr_region": used_mode,
             }
         texts[index] = "\n".join(deduped_lines) or None
-        new = [line for line in deduped_lines if not any(
-            SequenceMatcher(None, line, old).ratio() >= 0.92 for old in previous)]
+        new = [
+            line for line in deduped_lines
+            if not any(
+                SequenceMatcher(None, line, old).ratio() >= 0.86
+                or (len(line) >= 4 and line in old)
+                for old in previous
+            )
+        ]
         if new:
             prefix = "" if timestamp is None else "[%02d:%02d] " % divmod(int(timestamp), 60)
             lines.append(prefix + "\n".join(new))
@@ -366,7 +391,7 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
         conf_pass_ratio = round(conf_pass_tsv_words / total_tsv_words, 3) if total_tsv_words > 0 else None
         accepted_ratio = round(accepted_tsv_words / total_tsv_words, 3) if total_tsv_words > 0 else None
         scan_coverage = (
-            "full_frame" if "full" in used_modes else
+            "full_frame" if used_modes == {"full"} else
             "subtitle_only" if used_modes <= {"subtitle", "subtitle_narrow"} else
             "mixed"
         )
@@ -377,6 +402,9 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
             "accepted_word_ratio": accepted_ratio,
             "retained_word_ratio": accepted_ratio,
             "scan_coverage": scan_coverage,
+            "attempted_full_frame_ratio": round(attempted_full_count / n_frames, 3),
+            "final_full_frame_ratio": round(final_full_count / n_frames, 3),
+            "final_subtitle_frame_ratio": round(final_sub_count / n_frames, 3),
             "avg_confidence": round(overall_conf, 1) if overall_conf is not None else None,
         }
         retention_ok = accepted_ratio is None or accepted_ratio >= 0.45

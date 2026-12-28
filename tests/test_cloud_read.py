@@ -909,6 +909,49 @@ def test_no_speech_vad_keeps_metrics_and_tiny_medium_not_reliable(monkeypatch, t
     assert data["transcript_confidence"] == "medium"
     assert data["reliable_transcript_available"] is False
     assert data["quality_summary"]["reliable_transcript_available"] is False
+    assert data["quality_summary"]["overall_quality"] == "usable_with_caveats"
+    assert data["quality_summary"]["transcript_review_recommended"] is True
+    assert "tiny" in data["quality_summary"]["review_hint"]
+
+
+def test_ocr_mixed_scan_coverage_and_spatial_watermark_filtering(tmp_path, monkeypatch):
+    frames = []
+    for idx in range(1, 7):
+        f = tmp_path / f"f{idx}.jpg"
+        f.write_bytes(b"x" * 200)
+        frames.append((idx, float(idx * 5), f, (1000, 1000)))
+
+    call_log = []
+
+    def fake_run(args, **kwargs):
+        if args[0] == "ffmpeg":
+            vf = args[args.index("-vf") + 1]
+            call_log.append((Path(args[args.index("-i") + 1]).name, vf))
+            Path(args[-1]).write_bytes(b"img")
+            return NS(stdout=b"", stderr=b"", returncode=0)
+        if args[1] == "--list-langs":
+            return NS(stdout=b"chi_sim\neng", stderr=b"", returncode=0)
+        src_name, last_vf = call_log[-1]
+        is_full = "scale='min(1280,iw)'" in last_vf
+        if src_name == "f6.jpg" and is_full:
+            return NS(stdout=b"level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n", stderr=b"", returncode=0)
+        tsv = (
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+            f"5\t1\t1\t1\t1\t1\t120\t760\t300\t40\t92\t\u5976\u86d9\u9972\u517b\u6b65\u9aa4{src_name[1]}\n"
+            "5\t1\t1\t1\t1\t2\t820\t860\t140\t30\t95\t884129301\n"
+        ).encode()
+        return NS(stdout=tsv, stderr=b"", returncode=0)
+
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    monkeypatch.setattr("social_reader.keyframes._jpeg_size", lambda *_: (1000, 1000))
+    res = KeyframeResult()
+    ocr.read_frames(frames, res, "test-ocr-zh-mixed", ["zh"], 5, "ffmpeg", "auto", max_workers=1, debug=True)
+    assert res.ocr_metrics["scan_coverage"] == "mixed"
+    assert res.ocr_metrics["attempted_full_frame_ratio"] == 1.0
+    assert res.ocr_metrics["final_full_frame_ratio"] == round(5 / 6, 3)
+    assert res.ocr_metrics["final_subtitle_frame_ratio"] == round(1 / 6, 3)
+    assert "884129301" not in (res.ocr_text or "")
+    assert "884129301" in (res.ocr_raw_text or "")
 
 
 def test_subtitle_timeout_timings_preserved_and_rate_limit_skip_reason(monkeypatch, capsys):

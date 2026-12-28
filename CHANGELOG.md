@@ -2,6 +2,19 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.3.2] - 2026-12-28
+
+### Fixed
+- **Search outcome status & `provider_attempts` (`search/pipeline.py`, `schemas.py`)**: Stopped masking clean zero-result fallback searches with an earlier provider's `rate_limited` error; added `SearchResult.status` (`ok` / `partial_success` / `no_results` / `provider_blocked` / `timeout` / `invalid_input`), `partial_success`, and per-provider `provider_attempts` counts (`queries_run`, `duration_ms`, `raw_hits`, `normalized_hits`, `filtered_irrelevant`, `filtered_media_type`, `accepted_hits`).
+- **Unified relevance scoring across all search providers (`search/pipeline.py`)**: Replaced Bing-only relevance checks with unified `_assess_relevance` across DDG, Bing, SearXNG, Search API, and sidecar (matching `@handle`, exact query, CJK entities/bigrams, Latin words, and expanded queries), preventing irrelevant DDG hits from blocking Bing fallback.
+- **Query expansion on zero base hits (`search/pipeline.py`)**: Removed the `prov_added > 0` gate so `--expand-sug` runs up to 2 high-relevance expanded queries even when the original query returns 0 hits, recording `original_query`, `applied_queries`, and per-hit `applied_query`.
+- **Decoupled `--resolve` enrichment, per-hit error reporting & cooperative cancellation (`search/pipeline.py`, `_media_cache.py`)**: Replaced `ThreadPoolExecutor` with bounded daemon threads + `cancel_event` so CLI exit never hangs on slow resolves; stopped `@timed` from clobbering already-discovered search hits when `--resolve` times out; added per-hit `resolve_status` (`ok`/`failed`/`timeout`/`skipped`), sanitized `resolve_error_code`/`resolve_error_message`, and accurate `resolve_summary` counts.
+- **OCR `scan_coverage`, spatial watermark filtering & ASR `quality_summary` (`ocr.py`, `cli.py`)**: Fixed `scan_coverage` so mixed full-frame + subtitle frames accurately report `"mixed"` alongside `attempted_full_frame_ratio` / `final_full_frame_ratio` / `final_subtitle_frame_ratio`; filtered corner/bottom-right Douyin digit IDs spatially before line joining (preserving raw lines in `--ocr-debug`) and tightened adjacent similar-line merging; added `overall_quality`, `transcript_review_recommended`, and `review_hint` in `ReadResult.quality_summary`.
+
+### Added
+- **Video-focused search filtering (`--video-only` / `--media-type` / MCP `media_type`)**: Classifies `SearchHit.media_type` (`video`/`image`/`text`/`unverified`) and `media_verified`, filters known non-video URLs (`/note/`, `/photo/`), and prioritizes stream-verified video hits when `--resolve` is enabled.
+- **Search provider diagnostics in `social-reader doctor` (`cli.py`)**: Reports configured compliant search providers (SearXNG / Search API / Sidecar), active fallback order, and sanitized last-attempt status without leaking credentials.
+
 ## [0.3.1] - 2026-12-28
 
 ### Fixed

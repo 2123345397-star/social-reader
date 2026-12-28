@@ -84,9 +84,9 @@ def test_search_ddg_html_unwrap_and_dedup():
     other_url = _u(EX_HOST, "/not-douyin")
     html = (
         "<html><body>"
-        f'<a class="result__a" href="/l/?uddg={encoded_1}">First Video</a>'
+        f'<a class="result__a" href="/l/?uddg={encoded_1}">First 测试 Video</a>'
         '<a class="result__snippet">Snippet one</a>'
-        f'<a class="result__a" href="{dup_url}">Duplicate Video</a>'
+        f'<a class="result__a" href="{dup_url}">Duplicate 测试 Video</a>'
         f'<a class="result__a" href="{other_url}">Ignored</a>'
         "</body></html>"
     )
@@ -97,7 +97,7 @@ def test_search_ddg_html_unwrap_and_dedup():
     assert len(res.hits) == 1
     assert res.hits[0].canonical_url == _u(DY_HOST, "/video/1234567890")
     assert res.hits[0].video_id == "1234567890"
-    assert res.hits[0].title == "First Video"
+    assert res.hits[0].title == "First 测试 Video"
 
 
 def test_search_bing_rss_x_and_ddg_rate_limit_fallback():
@@ -134,27 +134,27 @@ def test_search_bing_rss_x_and_ddg_rate_limit_fallback():
         (
             "searxng",
             {"searxng_url": _u(EX_HOST)},
-            {"results": [{"url": _u(X_HOST, "/i/status/20"), "title": "SX", "content": "desc"}]},
+            {"results": [{"url": _u(X_HOST, "/i/status/20"), "title": "SX agents", "content": "desc"}]},
         ),
         (
             "api",
             {"search_api_key": "k-tavily", "search_api_provider": "tavily"},
-            {"results": [{"url": _u(X_HOST, "/i/status/21"), "title": "TV", "content": "desc"}]},
+            {"results": [{"url": _u(X_HOST, "/i/status/21"), "title": "TV agents", "content": "desc"}]},
         ),
         (
             "api",
             {"search_api_key": "k-serper", "search_api_provider": "serper"},
-            {"organic": [{"link": _u(X_HOST, "/i/status/22"), "title": "SP", "snippet": "desc"}]},
+            {"organic": [{"link": _u(X_HOST, "/i/status/22"), "title": "SP agents", "snippet": "desc"}]},
         ),
         (
             "api",
             {"search_api_key": "k-brave", "search_api_provider": "brave"},
-            {"web": {"results": [{"url": _u(X_HOST, "/i/status/23"), "title": "BR", "description": "desc"}]}},
+            {"web": {"results": [{"url": _u(X_HOST, "/i/status/23"), "title": "BR agents", "description": "desc"}]}},
         ),
         (
             "api",
             {"search_api_key": "k-bing", "search_api_provider": "bing"},
-            {"webPages": {"value": [{"url": _u(X_HOST, "/i/status/24"), "name": "BG", "snippet": "desc"}]}},
+            {"webPages": {"value": [{"url": _u(X_HOST, "/i/status/24"), "name": "BG agents", "snippet": "desc"}]}},
         ),
     ],
 )
@@ -220,7 +220,7 @@ def test_search_expand_sug_soft_fail_and_expansion():
         "douyin",
         "词向量",
         expand_sug=True,
-        provider_fn=lambda prov, q, n: [RawHit(url=_u(DY_HOST, "/video/111"), title="Main", source=prov)],
+        provider_fn=lambda prov, q, n: [RawHit(url=_u(DY_HOST, "/video/111"), title="词向量 讲解", source=prov)],
         sug_fn=lambda q: ([], "Douyin query suggest skipped (timeout)."),
         settings=Settings(),
     )
@@ -229,8 +229,8 @@ def test_search_expand_sug_soft_fail_and_expansion():
 
     def fake_provider(prov, q, n):
         if "教程" in q:
-            return [RawHit(url=_u(DY_HOST, "/video/222"), title="Expanded", source=prov)]
-        return [RawHit(url=_u(DY_HOST, "/video/111"), title="Base", source=prov)]
+            return [RawHit(url=_u(DY_HOST, "/video/222"), title="词向量 教程", source=prov)]
+        return [RawHit(url=_u(DY_HOST, "/video/111"), title="词向量 基础", source=prov)]
 
     res_exp = search_social(
         "douyin",
@@ -422,4 +422,205 @@ def test_search_audit_hardening_non_json_doctype_and_zero_hit_fallback():
 
     res_fb = search_social("x", "agents", provider="auto", settings=Settings(), http_client=_mock_client(handler), resolver=PUBLIC_DNS)
     assert res_fb.ok is True and res_fb.provider_used == "bing" and [h.video_id for h in res_fb.hits] == ["888"]
+
+
+def test_search_ddg_rate_limit_then_bing_empty_is_no_results_not_rate_limited():
+    irrelevant_items = "".join(
+        f"<item><title>Weather Update {i}</title><link>{_u(X_HOST, f'/news/status/{700 + i}')}</link>"
+        f"<description>Sunny afternoon forecast</description></item>"
+        for i in range(7)
+    )
+    rss = f'<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>{irrelevant_items}</channel></rss>'
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "duckduckgo" in req.url.host:
+            return httpx.Response(202, text="anomaly-modal challenge")
+        return httpx.Response(200, text=rss)
+
+    res = search_social("x", "奶蛙", provider="auto", limit=5, settings=Settings(), http_client=_mock_client(handler), resolver=PUBLIC_DNS)
+    assert res.ok is True
+    assert res.status == "no_results"
+    assert res.partial_success is True
+    assert res.error is None
+    assert res.hits == []
+    assert [a.provider for a in res.provider_attempts] == ["ddg", "bing"]
+    assert res.provider_attempts[0].ok is False and res.provider_attempts[0].error_code == "rate_limited"
+    assert res.provider_attempts[1].ok is True and res.provider_attempts[1].filtered_irrelevant >= 7
+    assert any("do not prove no content exists" in w for w in res.warnings)
+
+    blocked = search_social(
+        "douyin", "奶蛙", provider="auto", settings=Settings(),
+        http_client=_mock_client(lambda req: httpx.Response(429, text="blocked")),
+        resolver=PUBLIC_DNS,
+    )
+    assert blocked.ok is False and blocked.status == "provider_blocked"
+    assert blocked.error is not None and blocked.error.code == "rate_limited"
+    assert [a.provider for a in blocked.provider_attempts] == ["ddg", "bing"]
+    assert all(not a.ok for a in blocked.provider_attempts)
+
+
+def test_search_unified_relevance_filters_ddg_drift_and_falls_back_to_bing():
+    ddg_weather = (
+        "<html><body>"
+        f'<a class="result__a" href="{_u(X_HOST, "/weather/status/1001")}">今日天气预报 阴转多云</a>'
+        '<a class="result__snippet">明天降雨概率 20%</a>'
+        "</body></html>"
+    )
+    bing_frog = (
+        '<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel>'
+        f'<item><title>奶蛙饲养与环境布置指南</title><link>{_u(X_HOST, "/pet/status/1002")}</link>'
+        '<description>新手养奶蛙必看</description></item>'
+        "</channel></rss>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "duckduckgo" in req.url.host:
+            return httpx.Response(200, text=ddg_weather)
+        return httpx.Response(200, text=bing_frog)
+
+    res = search_social("x", "奶蛙", provider="auto", limit=5, settings=Settings(), http_client=_mock_client(handler), resolver=PUBLIC_DNS)
+    assert res.ok is True and res.status == "ok"
+    assert res.provider_used == "bing"
+    assert [h.video_id for h in res.hits] == ["1002"]
+    assert res.hits[0].relevance == "high" and res.hits[0].relevance_reason == "exact_query_match"
+    assert res.provider_attempts[0].provider == "ddg" and res.provider_attempts[0].filtered_irrelevant >= 1
+    assert res.provider_attempts[1].provider == "bing" and res.provider_attempts[1].accepted_hits == 1
+
+
+def test_search_expand_sug_triggers_when_original_query_has_zero_hits():
+    seen_queries: list[str] = []
+
+    def provider(prov: str, q: str, n: int) -> list[RawHit]:
+        seen_queries.append(q)
+        if "饲养" in q:
+            return [RawHit(url=_u(DY_HOST, "/video/777001"), title="奶蛙 饲养 避坑指南", source=prov)]
+        return []
+
+    res = search_social(
+        "douyin", "奶蛙", provider="bing", expand_sug=True, limit=5,
+        provider_fn=provider, sug_fn=lambda q: (["奶蛙 饲养"], None), settings=Settings(),
+    )
+    assert res.ok is True and res.status == "ok"
+    assert res.original_query == "奶蛙"
+    assert res.applied_queries == ["奶蛙", "奶蛙 饲养"]
+    assert any("饲养" in q for q in seen_queries)
+    assert [h.video_id for h in res.hits] == ["777001"]
+    assert res.hits[0].applied_query == "奶蛙 饲养"
+
+
+def test_search_video_only_filters_and_prioritizes_verified_videos(monkeypatch, capsys):
+    from social_reader import server
+    from social_reader.schemas import MediaItem
+
+    raw_dy = [
+        RawHit(url=_u(DY_HOST, "/note/901"), title="奶蛙 图文笔记", source="bing"),
+        RawHit(url=_u(DY_SHORT, "/frogshort/"), title="奶蛙 未知短链", source="bing"),
+        RawHit(url=_u(DY_HOST, "/video/902"), title="奶蛙 实拍视频", source="bing"),
+    ]
+    res_unverified = search_social(
+        "douyin", "奶蛙", provider="bing", media_type="video",
+        provider_fn=lambda p, q, n: raw_dy, settings=Settings(),
+    )
+    assert res_unverified.ok is True and res_unverified.media_type_filter == "video"
+    assert [h.canonical_url for h in res_unverified.hits] == [_u(DY_HOST, "/video/902"), _u(DY_SHORT, "/frogshort/")]
+    assert res_unverified.hits[0].media_type == "video" and res_unverified.hits[0].media_verified is False
+    assert res_unverified.hits[1].media_type == "unverified" and res_unverified.hits[1].media_verified is False
+    assert any("unverified" in w for w in res_unverified.warnings)
+
+    raw_x = [
+        RawHit(url=_u(X_HOST, "/u/status/501"), title="奶蛙 帖子1", source="bing"),
+        RawHit(url=_u(X_HOST, "/u/status/502"), title="奶蛙 帖子2", source="bing"),
+        RawHit(url=_u(X_HOST, "/u/status/503"), title="奶蛙 帖子3", source="bing"),
+    ]
+
+    def resolve_x_hit(url: str) -> ResolveResult:
+        if url.endswith("/501"):
+            return ResolveResult(platform="x", id="501", canonical_url=url, text_content="text only")
+        if url.endswith("/502"):
+            return ResolveResult(platform="x", id="502", canonical_url=url, media_urls=[MediaItem(type="video", url="https://v.example/a.mp4")])
+        raise TimeoutError("slow")
+
+    res_verified = search_social(
+        "x", "奶蛙", provider="bing", media_type="video", resolve=True,
+        provider_fn=lambda p, q, n: raw_x, resolve_fn=resolve_x_hit, settings=Settings(),
+    )
+    assert res_verified.ok is True and res_verified.partial_success is True
+    assert [h.video_id for h in res_verified.hits] == ["502", "503"]
+    assert res_verified.hits[0].media_type == "video" and res_verified.hits[0].media_verified is True
+    assert res_verified.hits[1].media_type == "unverified" and res_verified.hits[1].media_verified is False
+
+    seen_mt: list[str] = []
+    monkeypatch.setattr(cli, "search_social", lambda p, q, **kw: (seen_mt.append(kw.get("media_type", "any")), SearchResult(platform=p, query=q))[1])
+    assert cli.main(["search", "x", "奶蛙", "--video-only"]) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(server, "run_search", lambda p, q, **kw: (seen_mt.append(kw.get("media_type", "any")), SearchResult(platform=p, query=q))[1])
+    server.search_social_links("x", "奶蛙", media_type="video")
+    assert seen_mt == ["video", "video"]
+
+
+def test_search_resolve_timeout_keeps_hits_as_partial_success():
+    import time
+
+    def slow_resolve(url: str) -> ResolveResult:
+        time.sleep(0.35)
+        return ResolveResult(platform="x", id="1", canonical_url=url)
+
+    started = time.perf_counter()
+    res = search_social(
+        "x", "奶蛙", limit=3, resolve=True, provider="bing",
+        provider_fn=lambda p, q, n: [
+            RawHit(url=_u(X_HOST, f"/u/status/{300 + i}"), title=f"奶蛙 {i}", source=p) for i in range(3)
+        ],
+        resolve_fn=slow_resolve,
+        settings=Settings(total_timeout_sec=0.12, resolve_timeout_sec=0.5),
+    )
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.32
+    assert res.ok is True
+    assert res.status == "partial_success"
+    assert res.partial_success is True
+    assert res.error is None
+    assert len(res.hits) == 3
+    assert all(h.resolve_status == "timeout" and h.resolve_error_code == "timeout" for h in res.hits)
+    assert res.resolve_summary == {"requested": 3, "succeeded": 0, "failed": 0, "timed_out": 3, "skipped": 0}
+
+
+def test_search_resolve_exception_recorded_per_hit_not_swallowed():
+    def flaky_resolve(url: str) -> ResolveResult:
+        if url.endswith("/401"):
+            return ResolveResult(platform="x", id="401", canonical_url=url, text_content="ok")
+        raise ValueError("bad payload cookie=topsecret")
+
+    res = search_social(
+        "x", "奶蛙", limit=2, resolve=True, provider="bing",
+        provider_fn=lambda p, q, n: [
+            RawHit(url=_u(X_HOST, "/u/status/401"), title="奶蛙 1", source=p),
+            RawHit(url=_u(X_HOST, "/u/status/402"), title="奶蛙 2", source=p),
+        ],
+        resolve_fn=flaky_resolve,
+        settings=Settings(),
+    )
+    assert res.ok is True and res.partial_success is True and res.status == "partial_success"
+    assert res.hits[0].resolve_status == "ok" and res.hits[0].resolved is not None
+    assert res.hits[1].resolved is None and res.hits[1].resolve_status == "failed"
+    assert res.hits[1].resolve_error_code == "upstream_error"
+    assert "ValueError" in (res.hits[1].resolve_error_message or "")
+    assert "topsecret" not in res.model_dump_json()
+    assert res.resolve_summary == {"requested": 2, "succeeded": 1, "failed": 1, "timed_out": 0, "skipped": 0}
+    assert any("Resolved 1 of 2" in w and "1 failed" in w for w in res.warnings)
+
+
+def test_doctor_reports_search_providers_sanitized(monkeypatch, capsys):
+    monkeypatch.setenv("SOCIAL_READER_SEARXNG_URL", "https://search.example")
+    monkeypatch.setenv("SOCIAL_READER_SEARCH_API_KEY", "sk-secret-value")
+    monkeypatch.setenv("SOCIAL_READER_SEARCH_API_PROVIDER", "tavily")
+    assert cli.main(["doctor"]) == 0
+    raw = capsys.readouterr().out
+    assert "sk-secret-value" not in raw
+    data = json.loads(raw)
+    assert "searxng" in data["search"]["configured_providers"]
+    assert "api:tavily" in data["search"]["configured_providers"]
+    assert data["search"]["provider_order"]["x"][:2] == ["searxng", "api"]
+    assert data["search"]["providers"]["api"]["configured"] is True
+    assert data["search"]["providers"]["ddg"]["public_fallback"] is True
 

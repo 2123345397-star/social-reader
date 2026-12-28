@@ -13,7 +13,7 @@ from threading import Lock
 
 from ._deadline import budget, current, operation, progress, timeout_error
 from .config import Settings
-from .schemas import ResolveResult
+from .schemas import ResolveResult, SearchResult
 from .url_guard import MEDIA_LIMIT, UrlGuardError
 
 _lock = Lock()
@@ -109,7 +109,13 @@ def timed(func):
             result = func(*args, **kwargs)
             label = next(reversed(result.timings_ms), "resolve").removesuffix("_ms")
             if current.get().expired() and not (result.error and result.error.code == "timeout"):
-                result.ok, result.error = False, timeout_error(label)
+                if isinstance(result, SearchResult) and result.ok and result.hits:
+                    result.partial_success = True
+                    result.status = "partial_success"
+                else:
+                    result.ok, result.error = False, timeout_error(label)
+                    if isinstance(result, SearchResult):
+                        result.status = "timeout"
             if result.error and result.error.code == "timeout" and not result.error.stage:
                 result.error.stage = label
         result.timings_ms["total_ms"] = round((time.perf_counter() - start) * 1000)

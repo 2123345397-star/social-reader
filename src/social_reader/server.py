@@ -215,13 +215,15 @@ def search_social_links(
     resolve: bool = False,
     provider: Literal["auto", "searxng", "ddg", "bing", "api", "sidecar"] = "auto",
     expand_sug: bool = False,
+    media_type: Literal["any", "video", "image", "text"] = "any",
     lean: bool = False,
 ) -> CallToolResult:
     """Search public Douyin or X/Twitter links without login using the 3-layer search pipeline.
 
     Discovers public post links via search engines (SearXNG, Search API, DuckDuckGo HTML, or Bing RSS)
     or an explicit opt-in sidecar, normalizes and deduplicates URLs, and optionally resolves each hit's
-    metadata when resolve=True. Set expand_sug=True for lightweight Douyin query expansion.
+    metadata when resolve=True. Set media_type="video" to prioritize/filter verified video links, and
+    expand_sug=True for lightweight Douyin query expansion.
     """
     result = run_search(
         platform,
@@ -230,6 +232,7 @@ def search_social_links(
         resolve=resolve,
         provider=provider,
         expand_sug=expand_sug,
+        **({"media_type": media_type} if media_type != "any" else {}),
     )
     return _tool_result(output_payload(result, lean))
 

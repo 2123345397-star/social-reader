@@ -11,6 +11,8 @@ Platform = Literal["douyin", "x", "bilibili", "youtube", "unknown"]
 KeyframePlatform = Platform | Literal["local"]
 SearchPlatform = Literal["douyin", "x"]
 SearchProvider = Literal["auto", "searxng", "api", "ddg", "bing", "sidecar"]
+SearchMediaType = Literal["any", "video", "image", "text"]
+SearchStatus = Literal["ok", "partial_success", "no_results", "provider_blocked", "invalid_input", "timeout"]
 ErrorCode = Literal[
     "invalid_input",
     "unsupported_domain",
@@ -234,6 +236,20 @@ class ReadResult(BaseModel):
     timings_ms: dict[str, int]
 
 
+class ProviderAttempt(BaseModel):
+    provider: str
+    queries_run: int = 0
+    duration_ms: int = 0
+    ok: bool = True
+    error_code: ErrorCode | None = None
+    error_message: str | None = None
+    raw_hits: int = 0
+    normalized_hits: int = 0
+    filtered_irrelevant: int = 0
+    filtered_media_type: int = 0
+    accepted_hits: int = 0
+
+
 class SearchHit(BaseModel):
     url: str
     canonical_url: str
@@ -241,16 +257,31 @@ class SearchHit(BaseModel):
     title: str | None = None
     snippet: str | None = None
     source: str
+    applied_query: str | None = None
+    relevance: Literal["high", "medium", "low", "unverified"] = "unverified"
+    relevance_reason: str | None = None
+    media_type: Literal["video", "image", "text", "unverified"] = "unverified"
+    media_verified: bool = False
+    resolve_status: Literal["skipped", "ok", "failed", "timeout"] = "skipped"
+    resolve_error_code: ErrorCode | None = None
+    resolve_error_message: str | None = None
     resolved: ResolveResult | None = None
 
 
 class SearchResult(BaseModel):
     ok: bool = True
+    status: SearchStatus = "ok"
+    partial_success: bool = False
     platform: SearchPlatform
     query: str
+    original_query: str | None = None
+    applied_queries: list[str] = Field(default_factory=list)
+    media_type_filter: SearchMediaType = "any"
     provider_used: str | None = None
+    provider_attempts: list[ProviderAttempt] = Field(default_factory=list)
     expanded_queries: list[str] = Field(default_factory=list)
     hits: list[SearchHit] = Field(default_factory=list)
+    resolve_summary: dict[str, int] | None = None
     timings_ms: dict[str, int] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     error: ErrorInfo | None = None

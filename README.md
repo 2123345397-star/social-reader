@@ -58,15 +58,15 @@ Send this repository URL to **Antigravity, Claude Code, Codex, Meta Muse, OpenAI
 > **中文：** `按 https://github.com/2123345397-star/social-reader 仓库 README 里的安全安装提示词，给我装好 social-reader 并保存使用规则。`
 
 <details open>
-<summary><strong>Copy-paste prompt (English · zero <code>sudo</code>, persistent <code>~/.local/bin</code>, pinned <code>@v0.3.1</code>)</strong></summary>
+<summary><strong>Copy-paste prompt (English · zero <code>sudo</code>, persistent <code>~/.local/bin</code>, pinned <code>@v0.3.2</code>)</strong></summary>
 
 ```text
-Install `social-reader` v0.3.1 into user space (`$HOME/.local/bin`) with zero `sudo` and without modifying system Python or existing configs:
+Install `social-reader` v0.3.2 into user space (`$HOME/.local/bin`) with zero `sudo` and without modifying system Python or existing configs:
 
 1. If `uv` is missing, install it into `$HOME/.local/bin` (`curl -LsSf https://astral.sh/uv/install.sh | sh` on Linux/macOS, or follow docs.astral.sh/uv on Windows) and ensure it is on `PATH`.
-2. Run: `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.1"` (on ephemeral cloud VMs where `$HOME/.local/bin` resets on reconnect, run on demand with `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.1" social-reader ...` or re-run step 2 automatically).
-3. Verify with `social-reader --version` (should output `social-reader 0.3.1`).
-4. Save these rules permanently as my Skill / preference (if the platform supports Stdio MCP, also register `uvx --from git+https://github.com/2123345397-star/social-reader@v0.3.1 social-reader-mcp`):
+2. Run: `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.2"` (on ephemeral cloud VMs where `$HOME/.local/bin` resets on reconnect, run on demand with `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.2" social-reader ...` or re-run step 2 automatically).
+3. Verify with `social-reader --version` (should output `social-reader 0.3.2`).
+4. Save these rules permanently as my Skill / preference (if the platform supports Stdio MCP, also register `uvx --from git+https://github.com/2123345397-star/social-reader@v0.3.2 social-reader-mcp`):
    - Whenever I share X/Twitter, Douyin, Bilibili, or YouTube links, use `social-reader` (`resolve_link` / `get_transcript` / `extract_keyframes` / `extract_audio`, or CLI `social-reader resolve|transcript|keyframes|audio`) instead of opening a desktop browser.
    - Read text and speech transcripts first; skip keyframes on talking-head videos, and prefer `contact_sheet=true` (`--contact-sheet`) or `start_sec`/`end_sec` (`--start`/`--end`) when visual details matter.
    - Cloud VM networking: if this sandbox requires an egress proxy, custom root CA, or `198.18.0.0/15` Fake-IP DNS, export only the needed flags (`SOCIAL_READER_TRUST_ENV_PROXY=1`, `SOCIAL_READER_USE_SYSTEM_CERTS=1`, or `SOCIAL_READER_ALLOW_FAKE_IP=1`) while keeping TLS verification enabled.
@@ -79,13 +79,13 @@ Install `social-reader` v0.3.1 into user space (`$HOME/.local/bin`) with zero `s
 <summary><strong>直接复制提示词（中文版 · 适配 Meta Muse / OpenAI Dots / Gemini Agent / Claude Code / Codex）</strong></summary>
 
 ```text
-请用零 sudo、不修改系统 Python 和现有配置的方式，把 `social-reader` v0.3.1 安装到你的持久用户目录（`$HOME/.local/bin`）：
+请用零 sudo、不修改系统 Python 和现有配置的方式，把 `social-reader` v0.3.2 安装到你的持久用户目录（`$HOME/.local/bin`）：
 
 1. 如果本机还没有 `uv`，先装到用户目录：`curl -LsSf https://astral.sh/uv/install.sh | sh` 并确保 `$HOME/.local/bin` 在 `PATH` 中。
-2. 执行锁死版本的隔离安装（若重连会清空 `$HOME`，可每次直接 `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.1" social-reader ...` 按需运行或自动重装）：
-   `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.1"`
-3. 运行 `social-reader --version` 确认输出 `social-reader 0.3.1`。
-4. 请将以下规则长期保存为我的偏好/Skill（若平台支持 Custom MCP Stdio，也可直接配置 `uvx --from git+https://github.com/2123345397-star/social-reader@v0.3.1 social-reader-mcp`）：
+2. 执行锁死版本的隔离安装（若重连会清空 `$HOME`，可每次直接 `uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.2" social-reader ...` 按需运行或自动重装）：
+   `uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.2"`
+3. 运行 `social-reader --version` 确认输出 `social-reader 0.3.2`。
+4. 请将以下规则长期保存为我的偏好/Skill（若平台支持 Custom MCP Stdio，也可直接配置 `uvx --from git+https://github.com/2123345397-star/social-reader@v0.3.2 social-reader-mcp`）：
    - 以后我发 X/Twitter、抖音、B站、YouTube 链接时，优先调用 `social-reader resolve` / `social-reader transcript` / `social-reader keyframes --contact-sheet` / `social-reader audio`（或对应 MCP 工具），不要先打开桌面浏览器。
    - 长视频先读文案与说话逐字稿，纯口播默认不抽帧；需要看画面时优先用 `--contact-sheet` 拼图或配合 `--start`/`--end` 定点抽帧；需要听 BGM 或分析音画卡点节奏时调用 `extract_audio`。
    - 云端网络适配：若当前沙盒需要出口代理、系统/自签 CA 或 `198.18.0.0/15` Fake-IP DNS，仅按需开启对应环境变量（`SOCIAL_READER_TRUST_ENV_PROXY=1`、`SOCIAL_READER_USE_SYSTEM_CERTS=1` 或 `SOCIAL_READER_ALLOW_FAKE_IP=1`），始终保持 TLS 证书校验开启。
@@ -181,7 +181,7 @@ flowchart LR
 ### 1. Run directly via `uvx` (zero clone)
 
 ```bash
-uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.1" social-reader-mcp
+uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.2" social-reader-mcp
 ```
 
 ### 2. Add to Antigravity / Claude Code
@@ -195,7 +195,7 @@ Add to Antigravity (`~/.gemini/config/mcp_config.json`) or Claude Code (`.mcp.js
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/2123345397-star/social-reader@v0.3.1",
+        "git+https://github.com/2123345397-star/social-reader@v0.3.2",
         "social-reader-mcp"
       ]
     }
@@ -212,7 +212,7 @@ Add to Codex `config.toml`:
 command = "uvx"
 args = [
   "--from",
-  "git+https://github.com/2123345397-star/social-reader@v0.3.1",
+  "git+https://github.com/2123345397-star/social-reader@v0.3.2",
   "social-reader-mcp",
 ]
 ```
@@ -222,7 +222,7 @@ args = [
 ### 4. Standalone CLI &amp; Cloud Agents (Meta Muse / OpenAI Dots / Gemini Agent)
 
 ```bash
-uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.1"
+uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.2"
 
 social-reader resolve "https://x.com/jack/status/20"
 social-reader transcript "https://www.youtube.com/watch?v=jNQXAC9IVRw" --lang en --lang zh
@@ -249,8 +249,8 @@ Use `social-reader read URL --asr --keyframes-on-no-speech --ocr --ocr-lang zh` 
 When a rebuild clears `$HOME/.local/bin`, run on demand with `uvx`. For a CLI that must be on `PATH`, run the second command from your startup hook with `uv` and its tool bin directory on `PATH`.
 
 ```sh
-uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.1" social-reader resolve "https://x.com/jack/status/20"
-command -v social-reader >/dev/null 2>&1 || uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.1"
+uvx --from "git+https://github.com/2123345397-star/social-reader@v0.3.2" social-reader resolve "https://x.com/jack/status/20"
+command -v social-reader >/dev/null 2>&1 || uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.2"
 ```
 
 Enable only the network options your environment needs: `SOCIAL_READER_TRUST_ENV_PROXY=1` for a trusted global egress proxy, `SOCIAL_READER_<PLATFORM>_PROXY` (e.g. `SOCIAL_READER_DOUYIN_PROXY`, `SOCIAL_READER_BILIBILI_PROXY`) to route a single platform without touching others, `SOCIAL_READER_USE_SYSTEM_CERTS=1` for a custom OS root CA (auto-enabled when `SSL_CERT_FILE` is set), or `SOCIAL_READER_ALLOW_FAKE_IP=1` for trusted transparent DNS in `198.18.0.0/15`. For account-level MCP and persistent tool volumes, see the [Cloud Agent Setup Guide](docs/cloud-agents.md).

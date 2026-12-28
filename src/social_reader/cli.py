@@ -23,6 +23,8 @@ from .keyframes import _binary, extract_keyframes
 from .ocr import _installed, _tsv_capable
 from .schemas import AudioResult, ErrorInfo, KeyframeResult, ReadResult, ResolveResult, SearchResult, TranscriptResult, output_payload
 from .search import search_social
+from .search.pipeline import _provider_chain as _search_provider_chain
+from .search.pipeline import get_search_provider_statuses
 from .transcript import _disable_asr_telemetry, _native_stdout_to_stderr, get_transcript
 from .url_guard import UrlGuardError, classify_network_error
 
@@ -75,6 +77,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--resolve", action="store_true", help="Resolve each hit's metadata via social-reader adapters.")
     p_search.add_argument("--provider", choices=("auto", "searxng", "ddg", "bing", "api", "sidecar"), default="auto", help="Search provider (default auto).")
     p_search.add_argument("--expand-sug", action="store_true", help="Enable lightweight unauthenticated Douyin suggest query expansion.")
+    p_search.add_argument("--video-only", action="store_true", help="Filter/prioritize video hits (alias for --media-type video).")
+    p_search.add_argument("--media-type", choices=("any", "video", "image", "text"), default="any", help="Filter search hits by media type (default any).")
 
     doctor = sub.add_parser("doctor", help="Check local tools and sanitized cloud settings.")
     for command in (p_resolve, p_transcript, p_frames, p_audio, read, p_search, doctor):
@@ -185,7 +189,48 @@ def _doctor(settings):
                ("cloud_mode", "trust_env_proxy", "use_system_certs", "allow_fake_ip")}
     network["env_proxy_present"] = bool(getproxies_environment().keys() & {"http", "https", "all"})
     network["custom_ca_env_present"] = any(os.getenv(k) for k in CA_ENV)
-    return dict(ok=True, version=__version__, python=sys.version.split()[0], **tools, asr=packages, network=network)
+    last_search = get_search_provider_statuses()
+    configured_search = []
+    if settings.douyin_api_base_url:
+        configured_search.append("sidecar:douyin")
+    if settings.x_search_api_url:
+        configured_search.append("sidecar:x")
+    if settings.searxng_url:
+        configured_search.append("searxng")
+    if settings.search_api_key:
+        configured_search.append(f"api:{settings.search_api_provider}")
+    search_info = {
+        "configured_providers": configured_search,
+        "provider_order": {
+            "douyin": _search_provider_chain("auto", "douyin", settings),
+            "x": _search_provider_chain("auto", "x", settings),
+        },
+        "providers": {
+            "sidecar": {
+                "configured": bool(settings.douyin_api_base_url or settings.x_search_api_url),
+                "douyin_configured": bool(settings.douyin_api_base_url),
+                "x_configured": bool(settings.x_search_api_url),
+                "last_status": last_search.get("sidecar"),
+            },
+            "searxng": {
+                "configured": bool(settings.searxng_url),
+                "last_status": last_search.get("searxng"),
+            },
+            "api": {
+                "configured": bool(settings.search_api_key),
+                "provider": settings.search_api_provider if settings.search_api_key else None,
+                "last_status": last_search.get("api"),
+            },
+            "ddg": {"configured": True, "public_fallback": True, "last_status": last_search.get("ddg")},
+            "bing": {"configured": True, "public_fallback": True, "last_status": last_search.get("bing")},
+        },
+        "recommendation": (
+            None if configured_search else
+            "Only public ddg/bing fallbacks are active (often challenged in cloud VMs). "
+            "Configure SOCIAL_READER_SEARXNG_URL or SOCIAL_READER_SEARCH_API_KEY for reliable cloud search."
+        ),
+    }
+    return dict(ok=True, version=__version__, python=sys.version.split()[0], **tools, asr=packages, network=network, search=search_info)
 
 
 def _call(args, name, func, timings):
@@ -340,7 +385,19 @@ def _read_result(args, post, speech, frames, timings):
     )
     visual_avail = bool(visual or (nonvideo and image))
     low_conf_asr = bool(transcript and speech.source == "local_asr" and tr_quality == "low")
+    tr_review_recommended = bool(transcript and not reliable_tr)
+    if not ok:
+        overall_quality = "unavailable"
+    elif reliable_tr or (visual_avail and (not frames or frames.ocr_quality == "high")):
+        overall_quality = "reliable"
+    elif tr_review_recommended or visual_avail:
+        overall_quality = "low" if low_conf_asr and not visual_avail else "usable_with_caveats"
+    elif post.ok:
+        overall_quality = "metadata_only"
+    else:
+        overall_quality = "unavailable"
     quality_summary = {
+        "overall_quality": overall_quality,
         "ocr_status": stages["ocr"],
         "ocr_quality": frames.ocr_quality if frames else None,
         "transcript_status": (
@@ -348,8 +405,13 @@ def _read_result(args, post, speech, frames, timings):
         ) if speech else "skipped",
         "transcript_confidence": tr_quality,
         "reliable_transcript_available": reliable_tr,
+        "transcript_review_recommended": tr_review_recommended,
         "visual_content_available": visual_avail,
     }
+    if tr_review_recommended:
+        quality_summary["review_hint"] = (
+            "Transcript came from low-confidence or fast tiny ASR; consider re-running with --asr-model base/small or inspecting keyframes."
+        )
     return ReadResult(ok=ok, resolve=post, transcript=speech, keyframes=frames, content_read=content,
                       partial_success=ok and (any(not item.ok for item in items) or stages["ocr"] == "unavailable" or low_conf_asr),
                       content_status=kind, transcript_quality=tr_quality, transcript_confidence=tr_quality,
@@ -406,6 +468,7 @@ def _frames(args, source):
 
 
 def _search(args):
+    media_type = "video" if getattr(args, "video_only", False) else getattr(args, "media_type", "any")
     return search_social(
         args.platform,
         args.query,
@@ -413,6 +476,7 @@ def _search(args):
         resolve=args.resolve,
         provider=args.provider,
         expand_sug=args.expand_sug,
+        **({"media_type": media_type} if media_type != "any" else {}),
         settings=args.settings,
     )
 
