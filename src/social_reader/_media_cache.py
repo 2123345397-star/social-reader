@@ -165,6 +165,27 @@ def _stream_label(kind: str) -> str:
     return {"video": "muxed", "audio": "audio_only", "frames": "video_only"}.get(kind, "unknown")
 
 
+def has_cached_media(result, settings, kind) -> bool:
+    ttl = settings.media_cache_ttl_sec
+    if not ttl:
+        return False
+    initial_auth = result.auth_mode_used
+    scope = ""
+    if initial_auth == "byo_cookie":
+        jar = getattr(settings, f"{result.platform}_cookies_file", None)
+        if not jar:
+            return False
+        source = Path(jar).expanduser().resolve()
+        scope = f"{source}:{source.stat().st_mtime_ns}"
+    full_scope = (_scope(settings, result.platform), scope)
+    with _lock:
+        _sweep(ttl)
+        for candidate in (kind, "video") if kind != "video" else ("video",):
+            if _key(result, candidate, full_scope) in _entries:
+                return True
+    return False
+
+
 def cached_media(result, settings, directory, kind, download, *, enabled=True):
     """Never cache request options or credentials. Partition BYO media by source jar revision."""
     global _root

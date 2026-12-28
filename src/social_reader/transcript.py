@@ -139,6 +139,10 @@ _asr_sem = BoundedSemaphore(_asr_sem_limit)
 _AUDIO_FORMAT = "bestaudio[filesize<=256M]/bestaudio/best[height<=720]/best"
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,95})?")
 _SIMPLIFIED_ZH_PROMPT = "以下是简体中文内容。"
+_MODEL_SIZE_HINT = {
+    "tiny": "~75 MB", "base": "~142 MB", "small": "~466 MB",
+    "medium": "~1.5 GB", "large-v3": "~3.1 GB", "large-v3-turbo": "~1.6 GB",
+}
 
 
 def _effective_cpu_threads(configured: int = 0) -> int:
@@ -321,11 +325,15 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
         else:
             with stage(result, "decode_ms"):
                 samples = _decode_audio(audio, settings)
+            speech_sec: float | None = None
             if samples is not None:
                 result.duration_sec = result.media_duration_sec = len(samples) / 16000
                 with stage(result, "vad_ms"):
-                    if (not len(samples) or max(abs(samples.min()), abs(samples.max())) < 1e-4
-                            or _speech_seconds(samples) < 0.5):
+                    if not len(samples) or max(abs(samples.min()), abs(samples.max())) < 1e-4:
+                        speech_sec = 0.0
+                    else:
+                        speech_sec = _speech_seconds(samples)
+                    if speech_sec < 0.5:
                         result.asr_status = "no_speech_vad"
                         result.error = ErrorInfo(
                             code="no_transcript",
@@ -340,6 +348,9 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
             with sem:
                 queue_wait_ms = round((perf_counter() - q_started) * 1000)
                 result.timings_ms["asr_queue_ms"] = queue_wait_ms
+                if _model.cache_info().currsize == 0:
+                    approx = _MODEL_SIZE_HINT.get(settings.asr_model, "model weights")
+                    progress(f"model_load note: loading {settings.asr_model} (first run may download {approx} from Hugging Face)")
                 with stage(result, "model_load_ms"), _model_lock:
                     hits_before = _model.cache_info().hits
                     model = _model(settings.asr_model, settings.asr_device, settings.asr_compute_type, cpu_threads)
@@ -366,14 +377,19 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                 t_ms = result.timings_ms.get("transcribe_ms", 0)
                 avg_lp = round(sum(logprobs) / len(logprobs), 3) if logprobs else None
                 avg_nsp = round(sum(no_speech_probs) / len(no_speech_probs), 3) if no_speech_probs else None
-                quality = ("low" if avg_lp is not None and avg_lp < -0.7 else
-                           "medium" if avg_lp is not None and avg_lp < -0.4 else "high")
+                covered = sum(max(0.0, (seg.end_sec - seg.start_sec)) for seg in segments if seg.end_sec is not None)
+                quality = ("none" if not segments else
+                           "low" if avg_lp is None or avg_lp < -0.7 else
+                           "medium" if avg_lp < -0.4 else "high")
                 result.asr_metrics = {
                     "model": settings.asr_model,
                     "model_cache_hit": model_cache_hit,
                     "cpu_threads": cpu_threads,
                     "queue_wait_ms": queue_wait_ms,
                     "audio_duration_sec": round(dur, 2) if dur else None,
+                    "speech_seconds": round(speech_sec, 2) if speech_sec is not None else None,
+                    "speech_ratio": round(speech_sec / dur, 3) if speech_sec is not None and dur and dur > 0 else None,
+                    "segment_coverage_ratio": round(min(1.0, covered / dur), 3) if dur and dur > 0 and covered > 0 else None,
                     "transcribe_ms": t_ms,
                     "rtf": round((t_ms / 1000.0) / dur, 3) if dur and dur > 0 else None,
                     "avg_logprob": avg_lp,
@@ -514,7 +530,7 @@ def get_transcript(
             return result
 
         try:
-            target = run_with_timeout(lookup_subtitles, settings.subtitles_timeout_sec, "subtitles")
+            target = run_with_timeout(lookup_subtitles, settings.subtitles_timeout_sec, "subtitles", timings=result.timings_ms)
         except UrlGuardError as exc:
             result.ok = False
             result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage or "subtitles")

@@ -121,6 +121,7 @@ class MediaResult(BaseModel):
     metadata_duration_sec: float | None = None
     media_duration_sec: float | None = None
     media_cache_hit: bool | None = None
+    negative_cache_hit: bool | None = None
     cache_kind: str | None = None
     download_count: int | None = None
     downloaded_bytes: int | None = None
@@ -162,6 +163,7 @@ class KeyframeItem(BaseModel):
 
 class KeyframeResult(MediaResult):
     ocr_quality: Literal["high", "medium", "low", "noisy", "none", "unavailable"] | None = None
+    ocr_metrics: dict[str, Any] | None = None
     ocr_raw_text: str | None = None
     ok: bool = True
     platform: KeyframePlatform = "unknown"
@@ -217,6 +219,9 @@ class ReadResult(BaseModel):
     content_read: bool = False
     partial_success: bool = False
     content_status: Literal["transcript", "visual", "mixed", "metadata_only", "unavailable"] = "unavailable"
+    transcript_quality: Literal["high", "medium", "low", "none", "unavailable"] | None = None
+    reliable_transcript_available: bool = False
+    visual_content_available: bool = False
     stages: dict[str, str] = Field(default_factory=dict)
     ok: bool
     resolve: ResolveResult

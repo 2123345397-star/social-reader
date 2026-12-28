@@ -14,7 +14,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from ._deadline import downloaded, remaining
-from ._media_cache import cached_media, has_cached_lookup, peek_lookup, remember_lookup, stage as measure, timed
+from ._media_cache import cached_media, has_cached_lookup, has_cached_media, peek_lookup, remember_lookup, stage as measure, timed
 from .adapters._fields import number
 from .adapters._ytdlp import access_error, options
 from .adapters.bilibili import retry_bv
@@ -88,9 +88,8 @@ def _download_video(url: str, directory: Path, opts: dict, result, factory=None)
                             "audio" if vcodec == "none" and acodec != "none" else "video"
                         )
                     return path, kind
-            if opts.get("max_filesize") and not path.is_file():
-                raise DownloadError("The video exceeds the size limit.")
-    raise OSError("No video within the size limit was downloaded.")
+            raise OSError(f"Downloaded media file was not created ({path.name}).")
+    raise OSError("No media file was downloaded.")
 
 
 def _remote_media(result, settings, use_cookie, client, resolver, downloader, kind, process,
@@ -147,21 +146,27 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                     result.error = error
                     return None
 
-            cache_enabled = downloader is None and client is None and resolver is None and x_fetch_json is None and cookie is None
-            if cache_enabled and url:
-                cached_err = (peek_lookup("neg_fail", f"{url}\0too_large", settings, platform)
-                              or peek_lookup("neg_fail", f"{url}\0{kind}", settings, platform))
+            media_cache_on = downloader is None and client is None and resolver is None and x_fetch_json is None
+            neg_cache_on = media_cache_on and cookie is None and bool(url)
+            req_fmt = "asr_audio" if asr_download else {"video": MUXED_FORMAT, "frames": VIDEO_FORMAT, "audio": "bestaudio/best"}[kind]
+            neg_key = f"{url}\0{kind}\0{req_fmt}\0{MEDIA_LIMIT}" if url else ""
+            if neg_cache_on and not has_cached_media(result, settings, kind):
+                cached_err = peek_lookup("neg_fail", neg_key, settings, platform)
                 if cached_err is not None:
                     result.error = cached_err
-                    result.media_cache_hit = True
+                    result.negative_cache_hit = True
+                    result.media_cache_hit = False
                     result.download_count = 0
                     return result
-            path = cached_media(result, settings, tmp, kind, download, enabled=cache_enabled or cookie is not None and downloader is None and client is None and resolver is None and x_fetch_json is None)
-            if not path and cache_enabled and url and result.error:
-                if result.error.code == "too_large":
-                    remember_lookup("neg_fail", f"{url}\0too_large", settings, platform, result.error, max_ttl=60.0)
-                elif platform == "youtube" and result.error.code in {"auth_required", "rate_limited"}:
-                    remember_lookup("neg_fail", f"{url}\0{kind}", settings, platform, result.error, max_ttl=60.0)
+            try:
+                path = cached_media(result, settings, tmp, kind, download, enabled=media_cache_on)
+            except UrlGuardError as exc:
+                hint = exc.hint or ("Use resolve_link to inspect the image URLs directly." if "image note" in exc.message else None)
+                result.error = ErrorInfo(code=exc.code, message=exc.message, hint=hint, stage=exc.stage)
+                path = None
+            if not path and neg_cache_on and result.error:
+                if result.error.code == "too_large" or (platform == "youtube" and result.error.code in {"auth_required", "rate_limited"}):
+                    remember_lookup("neg_fail", neg_key, settings, platform, result.error, max_ttl=60.0)
             return process(path) if path else result
 
     final = with_cookie_access(platform, settings, use_cookie, result, attempt)

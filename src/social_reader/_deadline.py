@@ -85,17 +85,37 @@ def operation(name, *, check_after=True):
         stage_name.reset(token)
 
 
-def run_with_timeout(func, seconds: float, stage: str):
-    """Run a potentially blocking call with a hard wall-clock cap, bounded worker slots, and cooperative cancel signal."""
+def run_with_timeout(func, seconds: float, stage: str, *, timings: dict[str, int] | None = None):
+    """Run a potentially blocking call with a single absolute wall-clock deadline covering queue wait + execution."""
     from .url_guard import UrlGuardError
 
+    started = perf_counter()
     cap = min(seconds, remaining())
     if cap <= 0:
         err = timeout_error(stage)
         raise UrlGuardError(err.code, err.message, err.hint, stage=stage)
-    if not _isolated_sem.acquire(timeout=min(cap, 2.0)):
+    deadline_at = started + cap
+
+    acquire_cap = max(0.0, deadline_at - perf_counter())
+    if not _isolated_sem.acquire(timeout=acquire_cap):
+        if timings is not None:
+            timings["queue_wait_ms"] = round((perf_counter() - started) * 1000)
+            timings["worker_run_ms"] = 0
         err = timeout_error(stage, has_remaining_budget=remaining() > 1.0)
         raise UrlGuardError(err.code, f"{err.message} (isolated worker pool saturated)", err.hint, stage=stage)
+
+    acquired_at = perf_counter()
+    queue_wait_ms = round((acquired_at - started) * 1000)
+    if timings is not None:
+        timings["queue_wait_ms"] = queue_wait_ms
+
+    rem = deadline_at - acquired_at
+    if rem <= 0:
+        _isolated_sem.release()
+        if timings is not None:
+            timings["worker_run_ms"] = 0
+        err = timeout_error(stage, has_remaining_budget=remaining() > 1.0)
+        raise UrlGuardError(err.code, err.message, err.hint, stage=stage)
 
     future: Future = Future()
     cancelled = Event()
@@ -103,7 +123,8 @@ def run_with_timeout(func, seconds: float, stage: str):
     def target():
         tok = cancel_event.set(cancelled)
         try:
-            with budget(cap), operation(stage, check_after=False):
+            left = max(0.001, deadline_at - perf_counter())
+            with budget(left), operation(stage, check_after=False):
                 res = func()
                 if not future.done():
                     future.set_result(res)
@@ -116,13 +137,18 @@ def run_with_timeout(func, seconds: float, stage: str):
 
     ctx = copy_context()
     thread = Thread(target=ctx.run, args=(target,), daemon=True, name=f"sr-{stage}")
+    worker_started = perf_counter()
     thread.start()
     try:
-        return future.result(timeout=cap)
+        wait_rem = max(0.001, deadline_at - perf_counter())
+        return future.result(timeout=wait_rem)
     except FutureTimeoutError:
         cancelled.set()
         err = timeout_error(stage, has_remaining_budget=remaining() > 1.0)
         raise UrlGuardError(err.code, err.message, err.hint, stage=stage) from None
+    finally:
+        if timings is not None:
+            timings["worker_run_ms"] = round((perf_counter() - worker_started) * 1000)
 
 
 def timeout_error(stage, *, has_remaining_budget: bool | None = None):

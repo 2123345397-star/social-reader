@@ -94,7 +94,7 @@ def _speech_options(p_transcript):
     p_transcript.add_argument("--no-subtitles", action="store_true", help="Skip subtitle lookup and go straight to local ASR.")
     p_transcript.add_argument("--asr", action="store_true", help="Allow optional local faster-whisper ASR fallback.")
     p_transcript.add_argument("--asr-model", help="Whisper model name or org/repo, e.g. tiny or base.")
-    p_transcript.add_argument("--fast", action="store_true", help="Prefer the fast ASR tier (tiny model) unless --asr-model is set.")
+    p_transcript.add_argument("--fast", action="store_true", help="Prefer the fast ASR tier (tiny model) unless --asr-model is set; combine with --no-subtitles to skip slow public subtitle checks.")
     p_transcript.add_argument("--segments", action="store_true", help="Include raw per-cue timestamp segments (omitted by default to save tokens).")
 
 
@@ -300,9 +300,22 @@ def _read_result(args, post, speech, frames, timings):
         stages["ocr"] = "ok" if frames.ocr_text else frames.ocr_quality or "skipped"
         if frames.error and frames.error.stage == "ocr":
             stages["ocr"] = frames.error.code
+    if speech is None:
+        tr_quality = None
+    elif speech.ok:
+        tr_quality = "high" if speech.source == "subtitles" else ((speech.asr_metrics or {}).get("model_confidence") or "medium")
+    elif speech.error and speech.error.code == "no_transcript":
+        tr_quality = "none"
+    else:
+        tr_quality = "unavailable"
+    reliable_tr = bool(transcript and tr_quality in {"high", "medium"})
+    visual_avail = bool(visual or (nonvideo and image))
+    low_conf_asr = bool(transcript and speech.source == "local_asr" and tr_quality == "low")
     return ReadResult(ok=ok, resolve=post, transcript=speech, keyframes=frames, content_read=content,
-                      partial_success=ok and (any(not item.ok for item in items) or stages["ocr"] == "unavailable"),
-                      content_status=kind, stages=stages, timings_ms=timings)
+                      partial_success=ok and (any(not item.ok for item in items) or stages["ocr"] == "unavailable" or low_conf_asr),
+                      content_status=kind, transcript_quality=tr_quality,
+                      reliable_transcript_available=reliable_tr, visual_content_available=visual_avail,
+                      stages=stages, timings_ms=timings)
 
 
 def _audio(args, source):

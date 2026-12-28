@@ -664,8 +664,6 @@ def test_too_large_error_code_and_negative_cache(monkeypatch, tmp_path, capsys):
     url = "https://x.com/i/status/20"
     monkeypatch.setattr(_media_cache, "_lookups", {})
     monkeypatch.setattr(_media_cache, "_entries", {})
-    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="x", id="20", canonical_url=url))
-    monkeypatch.setitem(sys.modules, "faster_whisper", NS(WhisperModel=None))
     monkeypatch.setattr(keyframes, "_binary", lambda name, _: name)
     dl_calls = [0]
 
@@ -675,11 +673,143 @@ def test_too_large_error_code_and_negative_cache(monkeypatch, tmp_path, capsys):
 
     monkeypatch.setattr(keyframes, "_download_video", oversized)
     monkeypatch.setattr(keyframes, "resolve_x", lambda *a, **kw: ResolveResult(ok=False, platform="x"))
-    assert cli.main(["read", url, "--no-subtitles", "--asr", "--keyframes"]) == 0
-    data = json.loads(capsys.readouterr().out)
+    first = keyframes.extract_keyframes(url, count=1, output_dir=str(tmp_path))
+    second = keyframes.extract_keyframes(url, count=1, output_dir=str(tmp_path))
     assert dl_calls[0] == 1
-    assert data["transcript"]["error"]["code"] == "too_large"
-    assert data["keyframes"]["error"]["code"] == "too_large" and data["keyframes"]["media_cache_hit"] is True
+    assert first.error.code == "too_large"
+    assert second.error.code == "too_large" and second.negative_cache_hit is True and second.media_cache_hit is False
+
+
+def test_negative_cache_isolated_by_stream_kind_and_reverse(monkeypatch, tmp_path):
+    url = "https://www.bilibili.com/video/BV1xx411c7mD"
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    monkeypatch.setattr(_media_cache, "_root", NS(name=str(tmp_path)))
+
+    def fake_dl(target, directory, opts, result, factory=None):
+        if opts.get("format") == keyframes.VIDEO_FORMAT:
+            p = directory / "v.mp4"
+            p.write_bytes(b"video")
+            return p, "frames"
+        raise DownloadError("The video exceeds the size limit.")
+
+    monkeypatch.setattr(keyframes, "_download_video", fake_dl)
+    a_res = TranscriptResult(ok=False, platform="bilibili", id="BV1xx411c7mD", canonical_url=url)
+    a_out = keyframes._remote_media(a_res, Settings(), False, None, None, None, "audio", lambda p: a_res)
+    assert not a_out.ok and a_out.error.code == "too_large"
+    f_res = KeyframeResult(ok=False, platform="bilibili", id="BV1xx411c7mD", canonical_url=url)
+    f_out = keyframes._remote_media(f_res, Settings(), False, None, None, None, "frames", lambda p: KeyframeResult(ok=True, platform="bilibili"))
+    assert f_out.ok and f_out.negative_cache_hit is None
+
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(_media_cache, "_entries", {})
+
+    def fake_dl_rev(target, directory, opts, result, factory=None):
+        if opts.get("format") == keyframes.VIDEO_FORMAT:
+            raise DownloadError("The video exceeds the size limit.")
+        p = directory / "a.m4a"
+        p.write_bytes(b"audio")
+        return p, "audio"
+
+    monkeypatch.setattr(keyframes, "_download_video", fake_dl_rev)
+    f_res2 = KeyframeResult(ok=False, platform="bilibili", id="BV1xx411c7mD", canonical_url=url)
+    f_out2 = keyframes._remote_media(f_res2, Settings(), False, None, None, None, "frames", lambda p: f_res2)
+    assert not f_out2.ok and f_out2.error.code == "too_large"
+    a_res2 = TranscriptResult(ok=False, platform="bilibili", id="BV1xx411c7mD", canonical_url=url)
+    a_out2 = keyframes._remote_media(a_res2, Settings(), False, None, None, None, "audio", lambda p: TranscriptResult(ok=True, platform="bilibili"))
+    assert a_out2.ok
+
+
+def test_direct_link_url_guard_too_large_negative_cache(monkeypatch):
+    url = "https://www.douyin.com/video/123"
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    post = ResolveResult(platform="douyin", id="123", canonical_url=url, media_urls=[{"type": "video", "url": URL}])
+    calls = [0]
+
+    def fail_too_large(*args):
+        calls[0] += 1
+        raise url_guard.UrlGuardError("too_large", "The video exceeds the 256 MB download limit.")
+
+    monkeypatch.setattr(keyframes, "resolve_douyin", lambda *a, **kw: post)
+    monkeypatch.setattr(keyframes, "download_douyin_video", fail_too_large)
+    r1 = keyframes._remote_media(KeyframeResult(ok=False, platform="douyin", canonical_url=url), Settings(), False, None, None, None, "frames", lambda p: p)
+    r2 = keyframes._remote_media(KeyframeResult(ok=False, platform="douyin", canonical_url=url), Settings(), False, None, None, None, "frames", lambda p: p)
+    assert calls[0] == 1 and r1.error.code == "too_large" and r2.error.code == "too_large" and r2.negative_cache_hit is True
+
+
+def test_missing_file_with_small_filesize_not_too_large(tmp_path):
+    class MissingYDL:
+        def __init__(self, opts):
+            self.path = tmp_path / "missing.mp4"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def extract_info(self, url, download=True):
+            return {"id": "1", "filesize": 42}
+
+        def prepare_filename(self, info):
+            return str(self.path)
+
+    with pytest.raises(OSError, match="was not created"):
+        keyframes._download_video(URL, tmp_path, {"max_filesize": url_guard.MEDIA_LIMIT}, KeyframeResult(), factory=MissingYDL)
+
+
+def test_timeout_pool_queue_wait_counts_toward_budget():
+    import threading
+    import time as _time
+
+    acquired = []
+    for _ in range(_deadline._ISOLATED_MAX):
+        assert _deadline._isolated_sem.acquire(blocking=False)
+        acquired.append(True)
+
+    def release_one():
+        _time.sleep(0.10)
+        _deadline._isolated_sem.release()
+        acquired.pop()
+
+    t = threading.Thread(target=release_one, daemon=True)
+    t.start()
+    timings = {}
+    started = _time.perf_counter()
+    try:
+        with _deadline.budget(5.0):
+            with pytest.raises(url_guard.UrlGuardError) as exc:
+                _deadline.run_with_timeout(lambda: _time.sleep(2.0), 0.22, "subtitles", timings=timings)
+        elapsed = _time.perf_counter() - started
+        assert exc.value.code == "timeout"
+        assert elapsed < 0.36
+        assert timings["queue_wait_ms"] >= 70 and timings["worker_run_ms"] < 200
+    finally:
+        for _ in acquired:
+            _deadline._isolated_sem.release()
+
+
+def test_ocr_brand_words_and_asr_empty_segments_and_low_conf_read(monkeypatch, capsys):
+    for good in ("iPhone", "iPhone 16", "iOS app", "eBay seller", "X AI"):
+        assert ocr._meaningful(good), good
+    for bad in ("eS io", "Sic co Sao", "4 . ms p AAA NG"):
+        assert not ocr._meaningful(bad), bad
+
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="x", id="20", canonical_url="https://x.com/i/status/20"))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(
+        platform="x", ok=True, source="local_asr", full_text="fragment",
+        asr_metrics={"model_confidence": "low", "quality": "low", "avg_logprob": -0.943},
+    ))
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: KeyframeResult(
+        platform="x", ok=True, frames=[KeyframeItem(index=1, path="sheet", size_bytes=100)],
+    ))
+    assert cli.main(["read", "https://x.com/i/status/20", "--keyframes"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["transcript_quality"] == "low"
+    assert data["reliable_transcript_available"] is False
+    assert data["visual_content_available"] is True
+    assert data["partial_success"] is True
 
 
 def test_guarded_media_download_retries_transient_500(tmp_path, monkeypatch):

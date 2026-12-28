@@ -2,6 +2,19 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.2.9] - 2026-12-28
+
+### Fixed
+- **Per-stream negative caching & dedicated `negative_cache_hit` (`keyframes.py`, `_media_cache.py`, `schemas.py`)**: Removed the global `too_large` cache key so an oversized audio stream never blocks video frames (and vice versa). Negative cache keys now strictly bind `(url, kind, format, size_limit)`, positive media cache is always checked first, and negative hits report `negative_cache_hit=True` (`media_cache_hit=False`) instead of conflating with reused media.
+- **Unified `UrlGuardError` negative-cache boundary for Douyin/X direct links (`keyframes.py`)**: Caught `UrlGuardError` inside `_remote_media` so deterministic direct-link failures like `too_large` are cached per stream kind while transient network errors are never cached.
+- **No false `too_large` when file is missing (`keyframes.py`)**: Removed the fallback that classified any missing output file under `max_filesize` as `too_large` (e.g. `filesize=42` with missing file); `too_large` now triggers only on verified size or explicit limit exceedance, returning `upstream_error` otherwise.
+- **Absolute deadline across timeout pool queue + execution (`_deadline.py`, `transcript.py`)**: Tracked a single absolute `deadline_at` across semaphore acquisition and `future.result`, preventing queue wait from extending stage timeouts, and recorded `queue_wait_ms` and `worker_run_ms`.
+- **OCR brand-token preservation, coverage/retention metrics & multi-PSM fallback (`ocr.py`, `schemas.py`)**: Fixed `_meaningful()` rejecting valid mixed-case/brand terms (`iPhone`, `iPhone 16`, `iOS app`, `eBay seller`, `X AI`); added `ocr_metrics` (`readable_frame_ratio`, `high_quality_frame_ratio`, `retained_word_ratio`, `avg_confidence`) so overall `high` requires frame coverage, high-frame share, and word retention; added narrow subtitle band (`--psm 7`) and sparse full-frame (`--psm 11`) candidates in `auto` mode.
+- **ASR empty-segment rating & low-confidence `ReadResult` distinction (`transcript.py`, `cli.py`, `schemas.py`)**: Fixed empty `segments` / `avg_logprob=None` defaulting to `high` (now `none` / `low`); added VAD `speech_seconds`, `speech_ratio`, and `segment_coverage_ratio` to `asr_metrics`; added `transcript_quality`, `reliable_transcript_available`, and `visual_content_available` to `ReadResult` and marked low-confidence ASR as `partial_success=True`.
+
+### Added
+- **Cold-start ASR download progress note & `--fast` help (`transcript.py`, `cli.py`)**: Emitted approximate model download size in `--progress` on cold `model_load` (e.g. `base ~142 MB`), and documented pairing `--fast` with `--no-subtitles`.
+
 ## [0.2.8] - 2026-12-28
 
 ### Fixed
