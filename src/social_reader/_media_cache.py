@@ -185,7 +185,7 @@ def has_cached_media(result, settings, kind) -> bool:
             return False
         source = Path(jar).expanduser().resolve()
         scope = f"{source}:{source.stat().st_mtime_ns}"
-    full_scope = (_scope(settings, result.platform), scope)
+    full_scope = (_scope(settings, result.platform), settings.preview_max_height, settings.max_download_mb, scope)
     with _lock:
         _sweep(ttl)
         for candidate in (kind, "video") if kind != "video" else ("video",):
@@ -208,7 +208,7 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
             source = Path(jar).expanduser().resolve()
             scope = f"{source}:{source.stat().st_mtime_ns}"
     if ttl:
-        scope = (_scope(settings, result.platform), scope)
+        scope = (_scope(settings, result.platform), settings.preview_max_height, settings.max_download_mb, scope)
         with _lock:
             _sweep(ttl)
             for candidate in (kind, "video") if kind != "video" else ("video",):

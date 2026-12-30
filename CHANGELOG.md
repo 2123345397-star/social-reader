@@ -2,6 +2,20 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.3.5] - 2026-12-30
+
+### Fixed
+- **P0: Eliminate `SIGABRT` (exit 134) after ASR timeout + cross-process concurrency guard + visual budget reserve (`_asr_worker.py`, `transcript.py`, `cli.py`, `config.py`)**: Isolated CLI native faster-whisper/ONNX execution into a terminable child worker process (with `find_spec` pre-check in parent, private JSON stage events, and `terminate -> kill -> wait` reaping under a lifecycle lock before exit); replaced the process-local ASR semaphore with cross-process OS file-lock slots (`fcntl.flock` / `msvcrt.locking`); reserved visual budget (`--keyframes-reserve` / `SOCIAL_READER_KEYFRAMES_RESERVE_SEC`, default `min(25s, 28%)` when `>10s` remains) in `read` so ASR overruns cannot starve keyframes/OCR.
+- **P1: Preserve completed stage diagnostics & timings on timeout (`_asr_worker.py`, `transcript.py`, `cli.py`, `schemas.py`)**: Retained `subtitle_status` (`no_public_subtitles`, `auth_required`, etc.), set `asr_status="timeout"` and active `timeout_stage`/`error.stage`, and preserved completed `download_ms`/`decode_ms`/`vad_ms`/`model_load_ms` and warnings across timeouts.
+- **P1: Explicit `display_title_source` & empty-body verified-media search retention (`schemas.py`, `search/pipeline.py`)**: Added `ResolveResult.display_title_source` (`title` / `text_content` / `placeholder`) and separated primary body/tag evidence from author-only metadata so generic placeholders and unrelated author names no longer discard verified video hits when falling back to capped index clues, while contradictory real bodies are still rejected.
+- **P1: Explicit `ResolveResult.media_status` (`schemas.py`, `adapters/x.py`, `adapters/douyin.py`, `adapters/bilibili.py`, `adapters/_ytdlp.py`, `cli.py`)**: Distinguished `confirmed_av`, `confirmed_non_av`, and `unknown` so `read` skips X subtitles/ASR/keyframes only on confirmed non-AV posts and keeps fallback paths open when media status is unknown.
+- **P1: True interval intersection for `effective_speech_coverage_ratio` (`transcript.py`)**: Merged and intersected VAD speech intervals with deduplicated ASR segment intervals, reporting `speech_overlap_seconds`, `vad_speech_overlap_ratio`, and `effective_speech_coverage_method` (`interval_intersection` vs `upper_bound_estimate`).
+- **P1: Upstream search index coverage diagnostic & opt-in `doctor --test-search` (`schemas.py`, `search/pipeline.py`, `cli.py`)**: Added `no_upstream_coverage` status when all succeeding providers return only off-platform links (`normalized_hits == 0` with `filtered_wrong_platform > 0`), added bounded simplified `site:` fallback queries, and added offline-by-default `doctor --test-search` SSRF/TLS-guarded connectivity probes for configured providers.
+- **P2: ASR confidence vs reliability, configurable preview caps, opt-in `--fast-visual`, MCP 2.x compatibility & signed-URL output redaction (`cli.py`, `config.py`, `keyframes.py`, `ocr.py`, `server.py`, `schemas.py`)**:
+  - Kept `reliable_transcript_available=False` and `accuracy_verified=False` for `tiny` local ASR regardless of `avg_logprob`.
+  - Added `--max-height` / `SOCIAL_READER_PREVIEW_MAX_HEIGHT` (default `720`, `read --fast` defaults to `480`) and `--max-download-mb` / `SOCIAL_READER_MAX_DOWNLOAD_MB` (capped at `256` MiB), plus opt-in `--fast-visual` short-clip frame reduction and static duplicate OCR skipping.
+  - Made `server.py` and `tests/test_server.py` compatible with both MCP 1.x (`structuredContent`/`mimeType`) and MCP 2.x (`structured_content`/`mime_type`), and redacted signed query URLs in serialized CLI/MCP payloads.
+
 ## [0.3.4] - 2026-12-28
 
 ### Fixed

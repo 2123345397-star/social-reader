@@ -953,7 +953,7 @@ def test_v034_p1_cli_call_preserves_context_and_short_circuits_x_non_av(monkeypa
         cli, "resolve_link",
         lambda url, **kw: ResolveResult(
             platform="x", id="2103243305685225779", canonical_url=_u(X_HOST, "/NASA/status/2103243305685225779"),
-            text_content="Photo post", media_urls=[MediaItem(type="image", url=_u(EX_HOST, "/a.jpg"))],
+            text_content="Photo post", media_status="confirmed_non_av", media_urls=[MediaItem(type="image", url=_u(EX_HOST, "/a.jpg"))],
         ),
     )
     monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: (called.append("tr"), None)[1])
@@ -977,4 +977,72 @@ def test_v034_p1_cli_call_preserves_context_and_short_circuits_x_non_av(monkeypa
     assert "RuntimeError" in kf["error"]["message"]
 
 
+@pytest.mark.parametrize("handle", [None, "randomuser"])
+def test_verified_video_with_no_body_uses_index_clue(handle):
+    from social_reader.schemas import Author, MediaItem
 
+    post = ResolveResult(platform="x", author=Author(handle=handle) if handle else None,
+                         media_urls=[MediaItem(type="video", url="https://example.com/v")])
+    assert post.display_title_source == "placeholder" and post.display_title.endswith("x video")
+    result = search_social(
+        "x", "frogs", resolve=True, provider="bing", media_type="video", settings=Settings(),
+        provider_fn=lambda p, q, n: [RawHit("https://x.com/u/status/123", title="frogs", source=p)],
+        resolve_fn=lambda url: post,
+    )
+    hit, = result.hits
+    assert hit.media_verified and hit.media_type == "video"
+    assert hit.relevance == "medium" and hit.relevance_reason == "index_metadata_fallback"
+    assert ResolveResult(platform="x", title="frog").display_title_source == "title"
+    assert ResolveResult(platform="x", text_content="frog").display_title_source == "text_content"
+
+
+@pytest.mark.parametrize("platform", ["douyin", "x"])
+@pytest.mark.parametrize("resolve", [False, True])
+def test_zero_index_coverage(platform, resolve):
+    from social_reader.url_guard import UrlGuardError
+
+    queries = []
+    def provider(name, query, limit):
+        if name == "ddg":
+            raise UrlGuardError("rate_limited", "challenge")
+        queries.append(query)
+        return [RawHit("https://example.com/unrelated", source=name)]
+
+    result = search_social(platform, "frogs", provider_fn=provider, resolve=resolve, settings=Settings())
+    assert result.ok and result.error is None and not result.hits and result.status == "no_upstream_coverage"
+    assert any("SOCIAL_READER_SEARCH_API_KEY" in w for w in result.warnings)
+    assert f"site:{platform}.com frogs" in queries and len(queries) <= 4
+
+
+def test_doctor_probes_only_configured_search_and_hides_credentials(monkeypatch, capsys):
+    from social_reader.search import providers
+    from social_reader.url_guard import UrlGuardError
+
+    settings = Settings(search_api_key="secret-key", douyin_api_token="secret-token",
+                        douyin_api_base_url="https://example.com", searxng_url="https://example.net",
+                        x_search_api_url="https://example.org")
+    monkeypatch.setattr(Settings, "from_env", lambda: settings)
+    calls = []
+    def fake(method, url, **kwargs):
+        assert not kwargs["settings"].allow_fake_ip
+        calls.append(url)
+        if method == "POST":
+            raise UrlGuardError("auth_required", "secret-key", "secret-token")
+        return 200, b"{}"
+    monkeypatch.setattr(providers, "_read_bounded", fake)
+    monkeypatch.setattr(cli, "_binary", lambda *a: None)
+    assert cli.main(["doctor"]) == 0 and not calls
+    assert "probes" not in json.loads(capsys.readouterr().out)["search"]
+    assert cli.main(["doctor", "--test-search"]) == 0 and len(calls) == 4
+    output = capsys.readouterr().out
+    assert "secret-" not in output and "example." not in output
+    probes = json.loads(output)["search"]["probes"]
+    assert set(probes) == {"sidecar:x", "sidecar:douyin", "api:tavily", "searxng"}
+    assert probes["api:tavily"]["error_code"] == "auth_required"
+    assert all(p["tested"] and p["configured"] and p["latency_ms"] >= 0 for p in probes.values())
+    assert probes["searxng"]["ok"] and not probes["api:tavily"]["ok"]
+
+
+def test_doctor_probe_private_ip_block():
+    probe = cli._probe_search("searxng", Settings(searxng_url="https://127.0.0.1"))
+    assert not probe["ok"] and probe["error_code"] == "ssrf_blocked"

@@ -31,8 +31,13 @@ VideoDownloader = Callable[[str, Path, dict], Path]
 DurationProber = Callable[[str, Path, float], float | None]
 FrameExtractor = Callable[[str, Path, Path, int, float | None, int, float], None]
 SheetComposer = Callable[[str, list[Path], Path, int, float], None]
-VIDEO_FORMAT = "best[height<=720][ext=mp4]/best[height<=720]/bestvideo[height<=720]"
-MUXED_FORMAT = "best[height<=720]/bestaudio"
+_FORMATS = {
+    "video": "best[height<={height}]/bestaudio",
+    "frames": "best[height<={height}][ext=mp4]/best[height<={height}]/bestvideo[height<={height}]",
+    "audio": "bestaudio/best",
+}
+VIDEO_FORMAT = _FORMATS["frames"].format(height=720)
+MUXED_FORMAT = _FORMATS["video"].format(height=720)
 # Decode self-contained video containers only. Playlist/concat demuxers can open additional inputs.
 INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist",
                  "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg,asf,h264,hevc,m4v,mjpeg"]
@@ -61,20 +66,22 @@ def _probe_stream_kind(path: Path) -> str | None:
 
 
 def _download_video(url: str, directory: Path, opts: dict, result, factory=None):
+    limit = min(opts.get("max_filesize", MEDIA_LIMIT), MEDIA_LIMIT)
+
     def check_size(progress: dict) -> None:
         downloaded(progress.get("downloaded_bytes") or 0)
-        if (progress.get("downloaded_bytes") or 0) > MEDIA_LIMIT:
+        if (progress.get("downloaded_bytes") or 0) > limit:
             raise DownloadError("The video exceeds the size limit.")
 
     with (factory or YoutubeDL)(opts | {"progress_hooks": [check_size], "outtmpl": str(directory / "video.%(ext)s")}) as ydl:
         info = ydl.extract_info(url, download=True)
         if info:
             size_est = info.get("filesize") or info.get("filesize_approx") or 0
-            if isinstance(size_est, (int, float)) and size_est > MEDIA_LIMIT:
+            if isinstance(size_est, (int, float)) and size_est > limit:
                 raise DownloadError("The video exceeds the size limit.")
             path = Path(ydl.prepare_filename(info))
             if path.resolve().parent == directory.resolve() and path.is_file():
-                if path.stat().st_size > MEDIA_LIMIT:
+                if path.stat().st_size > limit:
                     raise DownloadError("The video exceeds the size limit.")
                 if path.stat().st_size > 0:
                     if (duration := number(info.get("duration"))) is not None:
@@ -95,6 +102,8 @@ def _download_video(url: str, directory: Path, opts: dict, result, factory=None)
 def _remote_media(result, settings, use_cookie, client, resolver, downloader, kind, process,
                   *, asr_download=None, x_fetch_json=None, douyin_resolver=None):
     platform, url = result.platform, result.canonical_url
+    fmt = _FORMATS[kind].format(height=settings.preview_max_height)
+    limit = settings.max_download_bytes
 
     def attempt(cookie):
         with tempfile.TemporaryDirectory(prefix="social-reader-") as directory:
@@ -121,13 +130,14 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                             url, settings=settings, http_client=client, resolver=resolver, use_byo_cookie=cookie is not None,
                         )
                     return direct(post, download_douyin_video)
-                opts = options(settings, platform, cookie)
+                opts = options(settings, platform, cookie) | {"max_filesize": limit}
 
                 def fetch(url):
                     if asr_download:
-                        return downloader(url, tmp, opts) if downloader else asr_download(url, tmp, opts, result)
-                    fmt = {"video": MUXED_FORMAT, "frames": VIDEO_FORMAT, "audio": "bestaudio/best"}[kind]
-                    opts.update(format=fmt, skip_download=False, max_filesize=MEDIA_LIMIT, fixup="never")
+                        return downloader(url, tmp, opts) if downloader else asr_download(
+                            url, tmp, opts, result, max_height=settings.preview_max_height,
+                        )
+                    opts.update(format=fmt, skip_download=False, fixup="never")
                     return downloader(url, tmp, opts) if downloader else _download_video(url, tmp, opts, result)
 
                 try:
@@ -151,8 +161,8 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
 
             media_cache_on = downloader is None and client is None and resolver is None and x_fetch_json is None
             neg_cache_on = media_cache_on and cookie is None and bool(url)
-            req_fmt = "asr_audio" if asr_download else {"video": MUXED_FORMAT, "frames": VIDEO_FORMAT, "audio": "bestaudio/best"}[kind]
-            neg_key = f"{url}\0{kind}\0{req_fmt}\0{MEDIA_LIMIT}" if url else ""
+            req_fmt = f"asr_audio:{settings.preview_max_height}" if asr_download else fmt
+            neg_key = f"{url}\0{kind}\0{req_fmt}\0{limit}" if url else ""
             if neg_cache_on and not has_cached_media(result, settings, kind):
                 cached_err = peek_lookup("neg_fail", neg_key, settings, platform)
                 if cached_err is not None:
@@ -364,7 +374,8 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
                   start_sec: float | None, end_sec: float | None, contact_sheet: bool,
                   probe_duration: DurationProber | None, frame_extractor: FrameExtractor | None,
                   ocr: bool, ocr_region: str, ocr_languages: list[str] | None, tesseract_path: str | None,
-                  sheet_composer: SheetComposer | None, ocr_max_workers: int = 2, ocr_debug: bool = False) -> KeyframeResult:
+                  sheet_composer: SheetComposer | None, ocr_max_workers: int = 2, ocr_debug: bool = False,
+                  fast_visual: bool = False) -> KeyframeResult:
     if ffprobe:
         try:
             with measure(result, "probe_ms"):
@@ -399,6 +410,8 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
                 window_end = min(end_sec, result.duration_sec) if end_sec is not None else effective_duration
                 if window_end <= window_start:
                     raise UrlGuardError("invalid_input", "end_sec must be greater than start_sec.")
+                if fast_visual and window_end - window_start < 10:
+                    count = min(count, 2 if window_end - window_start < 4 else 3)
                 slot = (window_end - window_start) / count
                 timestamps = [round(window_start + slot * (i + 0.5), 3) for i in range(count)]
                 for i, t in enumerate(timestamps, 1):
@@ -417,16 +430,29 @@ def _write_frames(video: Path, result: KeyframeResult, *, ffmpeg: str, ffprobe: 
                 candidate = stage / f"frame-{i:02}.jpg"
                 if candidate.is_file() and (size := _jpeg_size(candidate)):
                     extracted.append((i, t, candidate, size))
-            if result.duration_sec:
+            if result.duration_sec and not fast_visual:
                 _avoid_blank(extracted, window_start, slot, extract, ffmpeg, video, width, timeout)
             if not extracted:
                 raise UrlGuardError("upstream_error", "FFmpeg produced no readable JPEG frames.")
         texts, frame_meta = {}, {}
         if ocr:
             with measure(result, "ocr_ms"):
-                texts = read_frames(extracted, result, _binary("tesseract", tesseract_path),
+                selected = extracted
+                if fast_visual and (samples := _pixels(ffmpeg, [f[2] for f in extracted], timeout)):
+                    selected, seen = [], []
+                    for frame, pixels in zip(extracted, samples):
+                        if any(sum(abs(a-b) for a, b in zip(pixels, prev)) < 3 * len(pixels) for prev in seen):
+                            continue
+                        selected.append(frame)
+                        seen.append(pixels)
+                texts = read_frames(selected, result, _binary("tesseract", tesseract_path),
                                     ocr_languages, timeout, ffmpeg, ocr_region,
-                                    max_workers=ocr_max_workers, debug=ocr_debug, frame_meta=frame_meta)
+                                    max_workers=ocr_max_workers, debug=ocr_debug, frame_meta=frame_meta,
+                                    static_preview=fast_visual and len(selected) == 1 and len(extracted) > 1)
+                if fast_visual:
+                    result.ocr_metrics = (result.ocr_metrics or {}) | {
+                        "fast_visual_mode": True, "skipped_ocr_frames": len(extracted) - len(selected),
+                    }
         if contact_sheet:
             sheet_stage = stage / "contact-sheet.jpg"
             with measure(result, "compose_ms"):
@@ -463,7 +489,7 @@ def extract_keyframes(
     resolver: Resolver | None = None, video_downloader: VideoDownloader | None = None,
     probe_duration: DurationProber | None = None, frame_extractor: FrameExtractor | None = None,
     sheet_composer: SheetComposer | None = None, ocr: bool = False, ocr_languages: list[str] | None = None,
-    ocr_region: Literal["subtitle", "full", "auto"] = "subtitle", ocr_debug: bool = False,
+    ocr_region: Literal["subtitle", "full", "auto"] = "subtitle", ocr_debug: bool = False, fast_visual: bool = False,
 ) -> KeyframeResult:
     result = KeyframeResult(ok=False)
     try:
@@ -518,7 +544,7 @@ def extract_keyframes(
                 ffmpeg=ffmpeg, ffprobe=ffprobe, count=count, max_width=max_width, destination=destination,
                 run_id=run_id, timeout=max(30.0, settings.timeout_sec * 2), start_sec=start_val, end_sec=end_val,
                 contact_sheet=contact_sheet, probe_duration=probe_duration, frame_extractor=frame_extractor,
-                sheet_composer=sheet_composer, ocr_max_workers=settings.ocr_max_workers, ocr_debug=ocr_debug,
+                sheet_composer=sheet_composer, ocr_max_workers=settings.ocr_max_workers, ocr_debug=ocr_debug, fast_visual=fast_visual,
             )
 
         if not remote:

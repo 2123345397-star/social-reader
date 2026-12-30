@@ -1021,3 +1021,86 @@ def test_douyin_cached_resolve_silences_progress_noise(monkeypatch, tmp_path, ca
                                       settings, False, None, None, None, "frames", lambda p: KeyframeResult(ok=True, platform="douyin"))
     err = capsys.readouterr().err
     assert res.ok and "resolve start" not in err
+
+
+@pytest.mark.parametrize("media,status", [
+    (None, "confirmed_non_av"),
+    ({"photos": [{"url": "https://pbs.twimg.com/i"}]}, "confirmed_non_av"),
+    ({"external": {"url": "https://example.org/card"}}, "unknown"),
+    ({"all": [{"type": "unknown", "url": "https://example.org/a"}]}, "unknown"),
+    ({"videos": [{"url": "https://video.twimg.com/v"}]}, "confirmed_av"),
+])
+def test_x_media_status_controls_fallback(monkeypatch, capsys, media, status):
+    tweet = {"text": "caption"}
+    if media:
+        tweet["media"] = media
+    post = x.resolve_x("https://x.com/u/status/123", fetch_json=lambda *a: (200, {"tweet": tweet}))
+    assert post.media_status == status
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: post)
+    speech, frames = Mock(return_value=TranscriptResult(platform="x")), Mock(return_value=KeyframeResult())
+    monkeypatch.setattr(cli, "get_transcript", speech)
+    monkeypatch.setattr(cli, "extract_keyframes", frames)
+    cli.main(["read", post.canonical_url, "--asr", "--keyframes"])
+    assert speech.called == frames.called == (status != "confirmed_non_av")
+
+
+@pytest.mark.parametrize("flags,height", [([], 720), (["--fast"], 480), (["--fast", "--max-height", "360"], 360)])
+def test_preview_cli_overrides(monkeypatch, flags, height):
+    monkeypatch.setattr(Settings, "from_env", lambda: Settings())
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="youtube"))
+    frames = Mock(return_value=KeyframeResult())
+    monkeypatch.setattr(cli, "extract_keyframes", frames)
+    cli.main(["read", URL, "--keyframes", "--fast-visual", "--no-transcript", "--max-download-mb", "9", *flags])
+    options = frames.call_args.kwargs
+    assert options["fast_visual"] and options["settings"].preview_max_height == height
+    assert options["settings"].max_download_bytes == 9 * 1024**2
+
+
+def test_preview_environment_and_negative_cache_partition(monkeypatch):
+    monkeypatch.setenv("SOCIAL_READER_PREVIEW_MAX_HEIGHT", "360")
+    monkeypatch.setenv("SOCIAL_READER_MAX_DOWNLOAD_MB", "8")
+    monkeypatch.setenv("SOCIAL_READER_KEYFRAMES_RESERVE_SEC", "7")
+    settings = Settings.from_env()
+    assert (settings.preview_max_height, settings.max_download_mb, settings.keyframes_reserve_sec) == (360, 8, 7)
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    download = Mock(side_effect=DownloadError("The video exceeds the size limit."))
+    monkeypatch.setattr(keyframes, "_download_video", download)
+    for config in (settings, settings, Settings(preview_max_height=360), Settings()):
+        result = KeyframeResult(ok=False, platform="youtube", canonical_url=URL)
+        keyframes._remote_media(result, config, False, None, None, None, "video", lambda path: result)
+        assert result.error.code == "too_large"
+    assert download.call_count == 3
+    assert download.call_args_list[0].args[2]["format"] == "best[height<=360]/bestaudio"
+
+
+def test_signed_media_kept_private(monkeypatch, capsys):
+    url = "https://example.org/v.mp4?a=1&X-Amz-Signature=secret"
+    post = ResolveResult(platform="x", media_urls=[dict(type="video", url=url)], warnings=[f"preview {url}"])
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: post)
+    cli.main(["resolve", "x:123"])
+    assert "secret" not in capsys.readouterr().out and post.media_urls[0].url == url
+
+
+def test_metadata_only_video_adapters_confirm_media():
+    from social_reader.adapters import douyin
+
+    def metadata(*args):
+        return {"title": "sample"}
+
+    assert youtube.resolve_youtube(URL, ytdlp_extract=metadata).media_status == "confirmed_av"
+    post = bilibili.resolve_bilibili("https://www.bilibili.com/video/av123", ytdlp_extract=metadata)
+    assert post.media_status == "confirmed_av"
+    assert douyin._normalize({}, "video", "123").media_status == "confirmed_av"
+    assert douyin._normalize({}, "note", "123").media_status == "confirmed_non_av"
+    assert ResolveResult(platform="x").media_status == "unknown"
+
+
+@pytest.mark.parametrize("remaining_sec,expected", [(90, 65), (20, 14.4), (.3, .3)])
+def test_default_visual_reserve(monkeypatch, remaining_sec, expected):
+    monkeypatch.setattr(_deadline, "perf_counter", lambda: 10)
+    args = NS(command="read", settings=Settings(), keyframes=False, ocr=False, keyframes_on_no_speech=True)
+    with _deadline.budget(remaining_sec):
+        with cli._speech_budget(args):
+            assert _deadline.remaining() == pytest.approx(expected)
+        assert _deadline.remaining() == pytest.approx(remaining_sec)

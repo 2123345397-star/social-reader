@@ -125,19 +125,20 @@ def test_model_failure(local, monkeypatch, exc, code, hint):
     assert "secret" not in result.model_dump_json()
 
 
-def test_audio_selector_and_proxy(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mb,height", [(256, 720), (8, 360)])
+def test_audio_selector_and_proxy(monkeypatch, tmp_path, mb, height):
     for scheme in ("socks5", "socks5h"):
         with httpx.Client(proxy=f"{scheme}://localhost:9000"):
             pass
 
     def download(url, directory, opts, result, factory):
-        assert opts["format"] == "bestaudio[filesize<=256M]/bestaudio/best[height<=720]/best"
-        assert opts["max_filesize"] == MEDIA_LIMIT
+        assert opts["format"] == f"bestaudio[filesize<={mb}M]/bestaudio/best[height<={height}]/best"
+        assert opts["max_filesize"] == mb * 1024**2
         with factory({"quiet": True}) as ydl:
             assert callable(ydl.build_format_selector(opts["format"]))
 
     monkeypatch.setattr("social_reader.keyframes._download_video", download)
-    tr._download_audio("url", tmp_path, {}, None)
+    tr._download_audio("url", tmp_path, {"max_filesize": mb * 1024**2}, None, max_height=height)
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
@@ -197,3 +198,22 @@ def test_decoder_traceback_identifies_pyav(local):
     result = tr.get_transcript(local, allow_local_asr=True, asr_transcriber=decode_audio)
     assert result.error.code == "asr_unavailable" and "av==16.0.1" in result.error.hint
     assert "secret" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize("spans,seconds", [([(7, 10)], 0), ([(0, 2), (0, 2), (1, 3)], 3), ([(2, 6)], 1)])
+def test_exact_vad_overlap(local, monkeypatch, spans, seconds):
+    class TenSeconds(Samples):
+        def __len__(self):
+            return 160000
+
+    chunks = [{"start": 16000, "end": 48000}, {"start": 0, "end": 32000}]
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", NS(VadOptions=NS, get_speech_timestamps=lambda *a: chunks))
+    monkeypatch.setattr(tr, "_decode_audio", lambda *a: TenSeconds(.2))
+    segments = [NS(start=a, end=b, text="hello") for a, b in spans]
+    model = NS(transcribe=lambda *a, **kw: (segments, NS(language="en")))
+    monkeypatch.setattr(sys.modules["faster_whisper"], "WhisperModel", lambda *a, **kw: model)
+    metrics = tr.get_transcript(local, allow_local_asr=True).asr_metrics
+    assert metrics["effective_speech_coverage_method"] == "interval_intersection"
+    assert metrics["speech_seconds"] == 3 and metrics["speech_overlap_seconds"] == seconds
+    assert metrics["effective_speech_coverage_ratio"] == seconds / 10
+    assert metrics["vad_speech_overlap_ratio"] == round(seconds / 3, 3)

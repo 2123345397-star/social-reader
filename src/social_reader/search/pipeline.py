@@ -220,25 +220,21 @@ def _assess_post_resolve_relevance(
     Stale search engine titles/snippets are only consulted when resolved metadata is empty,
     so an irrelevant post cannot hide behind a stale search snippet.
     """
-    resolved_parts: list[str] = []
-    for part in (res.title, res.display_title, res.text_content):
-        if isinstance(part, str) and part.strip():
-            resolved_parts.append(part.strip())
+    body = [part.strip() for part in (res.title, res.text_content, *res.tags) if part and part.strip()]
+    author = []
     if res.author:
-        if res.author.name and res.author.name.strip():
-            resolved_parts.append(res.author.name.strip())
-        if res.author.handle and res.author.handle.strip():
-            resolved_parts.append(f"@{res.author.handle.strip().lstrip('@')}")
-    if res.tags:
-        resolved_parts.extend(t.strip() for t in res.tags if isinstance(t, str) and t.strip())
-    url_part = res.canonical_url or hit.canonical_url or ""
-    if resolved_parts:
-        rel, reason = _assess_relevance_text(resolved_parts, url_part, original_query, hit.applied_query)
-        if rel == "low" and reason == "no_query_overlap":
-            reason = "post_resolve_no_query_overlap"
-        return rel, reason
-    fallback_parts = [part for part in (hit.title, hit.snippet) if part and part.strip()]
-    return _assess_relevance_text(fallback_parts, url_part, original_query, hit.applied_query)
+        if res.author.name:
+            author.append(res.author.name)
+        if res.author.handle:
+            author.append("@" + res.author.handle.lstrip("@"))
+    url = res.canonical_url or hit.canonical_url or ""
+    rel, reason = _assess_relevance_text(body + author, url, original_query, hit.applied_query)
+    if body:
+        return rel, "post_resolve_no_query_overlap" if reason == "no_query_overlap" else reason
+    if rel in {"high", "medium"}:
+        return "medium", reason
+    clue, _ = _assess_relevance(hit, original_query, hit.applied_query)
+    return ("medium" if clue in {"high", "medium"} else "unverified"), "index_metadata_fallback"
 
 
 def _infer_url_media_type(url: str, platform: SearchPlatform, kind: str | None = None) -> str:
@@ -346,16 +342,16 @@ def _build_queries(platform: SearchPlatform, query: str, media_type: SearchMedia
         ]
         if media_type != "video":
             qs.append(f"site:douyin.com/note {q}")
-        return qs
+        return [*qs, f"site:douyin.com {q}"]
     m = _AT_HANDLE_RE.match(q)
     if m and q.startswith("@"):
         handle = m.group(1)
         rest = q[m.end():].strip()
         primary = f"site:x.com/{handle}/status {rest}".strip() if rest else f"site:x.com/{handle}/status"
-        return [primary, f'(site:x.com OR site:twitter.com) "/status/" {q}']
+        return [primary, f'(site:x.com OR site:twitter.com) "/status/" {q}', f"site:x.com {q}"]
     return [
         f'(site:x.com OR site:twitter.com) "/status/" {q}',
-        f"site:x.com {q} status",
+        f"site:x.com {q}",
     ]
 
 
@@ -910,6 +906,19 @@ def search_social(
 
     succeeded_providers = [a.provider for a in attempts if a.ok]
     failed_providers = [a.provider for a in attempts if not a.ok]
+    if succeeded_providers and not combined_hits and all(
+        a.normalized_hits == 0 and a.filtered_wrong_platform > 0 for a in attempts if a.ok
+    ):
+        result.ok = True
+        result.error = None
+        result.status = "no_upstream_coverage"
+        result.partial_success = bool(failed_providers or budget_exhausted)
+        result.warnings.append(
+            f"Upstream public search indexes returned zero links on {platform}. Configure "
+            "SOCIAL_READER_SEARXNG_URL, SOCIAL_READER_SEARCH_API_KEY or a search sidecar."
+        )
+        _finalize_providers(result, discovery_provider, succeeded_providers)
+        return result
 
     if resolve:
         if agg_summary["requested"] > 0 or agg_summary["skipped"] > 0:

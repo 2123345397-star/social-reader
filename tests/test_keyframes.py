@@ -275,3 +275,39 @@ def test_douyin_video_is_pinned_and_cleaned_up(tmp_path, installed_binaries):
     assert result.ok and result.auth_mode_used == "byo_cookie" and len(result.frames) == 1
     assert seen == [("www.iesdouyin.com", "sid=local-token"), ("video.cdn.example", None)]
     assert not downloaded[0].parent.exists()
+
+
+@pytest.mark.parametrize("duration,count", [(3, 2), (6.9, 3), (15, 6)])
+def test_static_fast_visual_ocr_and_download_limits(tmp_path, installed_binaries, monkeypatch, duration, count):
+    from social_reader import ocr
+
+    def download(url, tmp, opts):
+        assert opts["max_filesize"] == 1024**2 and "height<=360" in opts["format"]
+        path = tmp / "video"
+        path.touch()
+        return path
+
+    calls = []
+    def tesseract(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(ocr, "_installed", lambda *a: {"eng"})
+    monkeypatch.setattr(ocr.subprocess, "run", tesseract)
+    monkeypatch.setattr(keyframes, "_pixels", lambda exe, paths, timeout: [bytes([100+i%2])*32 for i in range(len(paths))])
+    settings = Settings(max_download_mb=0, preview_max_height=360)
+    result = extract_keyframes(VIDEO_ID, settings=settings, fast_visual=True, ocr=True, ocr_region="auto",
+                               output_dir=str(tmp_path), video_downloader=download, probe_duration=lambda *a: duration,
+                               frame_extractor=lambda exe, src, path, *a: path.write_bytes(JPEG))
+    assert result.ok and len(result.frames) == count and len(calls) == 1
+    assert result.ocr_metrics["fast_visual_mode"] and result.ocr_metrics["skipped_ocr_frames"] == count - 1
+    assert Settings(max_download_mb=999).max_download_bytes == url_guard.MEDIA_LIMIT
+
+
+def test_direct_download_configured_limit(tmp_path):
+    def respond(request):
+        return httpx.Response(200, stream=httpx.ByteStream(b"12345"))
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, pytest.raises(UrlGuardError) as error:
+        guarded_public_media_download("https://cdn.example/movie", tmp_path / "video", timeout=1, max_redirects=1,
+                                      headers={}, client=client, resolver=lambda host: ["8.8.8.8"], max_download_bytes=4)
+    assert error.value.code == "too_large" and not (tmp_path / "video").exists()

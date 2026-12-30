@@ -134,6 +134,7 @@ def _normalize(post: dict, kind: str, post_id: str) -> ResolveResult:
         tags=hashtags(raw_tags, caption),
         public_metrics=metrics,
         media_urls=media,
+        media_status="confirmed_av" if kind == "video" else "confirmed_non_av",
     )
 
 
@@ -335,6 +336,7 @@ def download_douyin_video(post: ResolveResult, directory: Path, settings: Settin
         if media.type == "video":
             return guarded_public_media_download(
                 media.url, directory / "video", timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
+                max_download_bytes=settings.max_download_bytes,
                 headers={"User-Agent": MOBILE_USER_AGENT, "Referer": "https://www.douyin.com/"},
                 client=client, resolver=resolver, allow_fake_ip=settings.allow_fake_ip,
                 trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,

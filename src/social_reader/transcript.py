@@ -3,13 +3,15 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from functools import lru_cache
+from importlib.util import find_spec
 from inspect import signature
 from pathlib import Path
-from threading import BoundedSemaphore, Lock, RLock
-from time import perf_counter
+from tempfile import gettempdir
+from threading import Lock, RLock
+from time import perf_counter, sleep
 from traceback import walk_tb
 from urllib.parse import urlsplit
 
@@ -133,10 +135,7 @@ def _native_stdout_to_stderr():
 
 
 _model_lock = Lock()
-_asr_sem_lock = Lock()
-_asr_sem_limit = 1
-_asr_sem = BoundedSemaphore(_asr_sem_limit)
-_AUDIO_FORMAT = "bestaudio[filesize<=256M]/bestaudio/best[height<=720]/best"
+_AUDIO_FORMAT = "bestaudio[filesize<={mb}M]/bestaudio/best[height<={height}]/best"
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,95})?")
 _SIMPLIFIED_ZH_PROMPT = "以下是简体中文内容。"
 _MODEL_SIZE_HINT = {
@@ -145,7 +144,7 @@ _MODEL_SIZE_HINT = {
 }
 
 
-def _effective_cpu_threads(configured: int = 0) -> int:
+def _effective_cpu_threads(configured: int = 0, concurrent: int = 1) -> int:
     if configured > 0:
         return configured
     cpus = float(os.cpu_count() or 2)
@@ -161,29 +160,45 @@ def _effective_cpu_threads(configured: int = 0) -> int:
                 cpus = min(cpus, quota / period)
         except (OSError, ValueError):
             pass
-    return max(1, min(4, int(cpus) or 1))
+    return max(1, min(4, int(cpus / concurrent)))
 
 
-def _asr_semaphore(limit: int) -> BoundedSemaphore:
-    global _asr_sem, _asr_sem_limit
-    limit = max(1, min(8, limit))
-    with _asr_sem_lock:
-        if limit != _asr_sem_limit:
-            _asr_sem = BoundedSemaphore(limit)
-            _asr_sem_limit = limit
-        return _asr_sem
+@contextmanager
+def _asr_slot(limit):
+    directory = Path(gettempdir()) / "social-reader" / "asr-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    while True:
+        remaining()
+        for i in range(limit):
+            with (directory / f"slot-{i}.lock").open("a+b") as slot:
+                slot.seek(0)
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(slot.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except (BlockingIOError, PermissionError):
+                    continue
+                yield
+                return
+        sleep(remaining(0.05))
 
 
 def _is_simplified_chinese(preferred_tag: str) -> bool:
     return preferred_tag.strip().lower().replace("_", "-") in {"zh", "zh-cn", "zh-hans", "zh-sg"}
 
 
-def _download_audio(url: str, directory: Path, extract_options: dict, result):
+def _download_audio(url: str, directory: Path, extract_options: dict, result, *, max_height=720):
     from .keyframes import _download_video
 
     # Minimal downloader implementations may support only a single format name.
-    fmt = _AUDIO_FORMAT if hasattr(YoutubeDL, "build_format_selector") else "bestaudio"
-    opts = extract_options | {"skip_download": False, "format": fmt, "fixup": "never", "max_filesize": MEDIA_LIMIT}
+    limit = min(MEDIA_LIMIT, extract_options.get("max_filesize", MEDIA_LIMIT))
+    fmt = _AUDIO_FORMAT.format(mb=limit // 1024**2, height=max_height)
+    if not hasattr(YoutubeDL, "build_format_selector"):
+        fmt = "bestaudio"
+    opts = extract_options | {"skip_download": False, "format": fmt, "fixup": "never", "max_filesize": limit}
     return _download_video(url, directory, opts, result, YoutubeDL)
 
 
@@ -257,7 +272,47 @@ def _speech_seconds(samples):
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     chunks = get_speech_timestamps(samples, VadOptions(speech_pad_ms=0))
-    return sum(chunk["end"] - chunk["start"] for chunk in chunks) / 16000
+    intervals = _merged((c["start"] / 16000, c["end"] / 16000) for c in chunks)
+    return sum(b - a for a, b in intervals), intervals
+
+
+def _merged(intervals):
+    merged = []
+    for start, end in sorted(intervals):
+        start = max(0, start)
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _coverage(segments, vad, speech_sec, duration):
+    if not duration or duration <= 0:
+        return {"segment_coverage_ratio": None, "effective_speech_coverage_ratio": None}
+    spans = _merged((s.start_sec, min(duration, s.end_sec)) for s in segments if s.end_sec is not None)
+    covered = sum(b - a for a, b in spans)
+    metrics = {"segment_coverage_ratio": round(covered / duration, 3), "effective_speech_coverage_ratio": None}
+    if vad is not None:
+        overlap = 0.0
+        i = 0
+        for a, b in vad:
+            while i < len(spans) and spans[i][0] < b:
+                start, end = spans[i]
+                overlap += max(0, min(b, end) - max(a, start))
+                if end > b:
+                    break
+                i += 1
+        metrics.update(effective_speech_coverage_method="interval_intersection",
+                       speech_overlap_seconds=round(overlap, 2),
+                       vad_speech_overlap_ratio=round(overlap / speech_sec, 3) if speech_sec else None,
+                       effective_speech_coverage_ratio=round(overlap / duration, 3))
+    elif speech_sec is not None:
+        metrics.update(effective_speech_coverage_method="upper_bound_estimate",
+                       effective_speech_coverage_ratio=round(min(speech_sec, covered) / duration, 3))
+    return metrics
 
 
 def _accepts(func, **kwargs):
@@ -343,24 +398,38 @@ def _segments(items, *, flags: dict | None = None):
 
 
 @_native_stdout_to_stderr()
-def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool = False):
+def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool = False, report=None):
+    @contextmanager
+    def step(name):
+        if report:
+            report(name)
+        with stage(result, name + "_ms"):
+            yield
+        if report:
+            report(name, done=True)
+
     try:
         if custom:
-            with stage(result, "transcribe_ms"):
+            with step("transcribe"):
                 kwargs = {"language": language} if _accepts(custom, language=language) else {}
                 items, language = custom(audio, settings, **kwargs)
                 segments = list(_segments(items))
         else:
-            with stage(result, "decode_ms"):
+            with step("decode"):
                 samples = _decode_audio(audio, settings)
+            vad = None
             speech_sec: float | None = None
             if samples is not None:
                 result.duration_sec = result.media_duration_sec = len(samples) / 16000
-                with stage(result, "vad_ms"):
+                with step("vad"):
                     if not len(samples) or max(abs(samples.min()), abs(samples.max())) < 1e-4:
                         speech_sec = 0.0
                     else:
-                        speech_sec = _speech_seconds(samples)
+                        detected = _speech_seconds(samples)
+                        if isinstance(detected, tuple):
+                            speech_sec, vad = detected
+                        else:
+                            speech_sec = detected
                     if speech_sec < 0.5:
                         dur = result.media_duration_sec or result.duration_sec
                         result.asr_status = "no_speech_vad"
@@ -380,22 +449,21 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                                  "Use extract_keyframes (contact_sheet=true) or OCR to inspect on-screen text.",
                         )
                         return result
-            cpu_threads = _effective_cpu_threads(settings.asr_cpu_threads)
-            sem = _asr_semaphore(settings.asr_max_concurrent)
-            q_started = perf_counter()
-            with sem:
-                queue_wait_ms = round((perf_counter() - q_started) * 1000)
-                result.timings_ms["asr_queue_ms"] = queue_wait_ms
+            cpu_threads = _effective_cpu_threads(settings.asr_cpu_threads, settings.asr_max_concurrent)
+            with ExitStack() as stack:
+                with step("asr_queue"):
+                    stack.enter_context(_asr_slot(settings.asr_max_concurrent))
+                queue_wait_ms = result.timings_ms["asr_queue_ms"]
                 if _model.cache_info().currsize == 0:
                     approx = _MODEL_SIZE_HINT.get(settings.asr_model, "model weights")
                     progress(f"model_load note: loading {settings.asr_model} (first run may download {approx} from Hugging Face)")
-                with stage(result, "model_load_ms"), _model_lock:
+                with step("model_load"), _model_lock:
                     hits_before = _model.cache_info().hits
                     model = _model(settings.asr_model, settings.asr_device, settings.asr_compute_type, cpu_threads)
                     model_cache_hit = _model.cache_info().hits > hits_before
                 logprobs: list[float] = []
                 no_speech_probs: list[float] = []
-                with stage(result, "transcribe_ms"):
+                with step("transcribe"):
                     opts: dict = dict(language=language, vad_filter=True, condition_on_previous_text=False)
                     if simplified_zh and _accepts(model.transcribe, initial_prompt=_SIMPLIFIED_ZH_PROMPT):
                         opts["initial_prompt"] = _SIMPLIFIED_ZH_PROMPT
@@ -416,7 +484,6 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                 t_ms = result.timings_ms.get("transcribe_ms", 0)
                 avg_lp = round(sum(logprobs) / len(logprobs), 3) if logprobs else None
                 avg_nsp = round(sum(no_speech_probs) / len(no_speech_probs), 3) if no_speech_probs else None
-                covered = sum(max(0.0, (seg.end_sec - seg.start_sec)) for seg in segments if seg.end_sec is not None)
                 rep_detected = bool(rep_flags.get("repetition_detected"))
                 quality = ("none" if not segments else
                            "low" if rep_detected or avg_lp is None or avg_lp < -0.7 else
@@ -429,12 +496,8 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
                     "audio_duration_sec": round(dur, 2) if dur else None,
                     "speech_seconds": round(speech_sec, 2) if speech_sec is not None else None,
                     "speech_ratio": round(speech_sec / dur, 3) if speech_sec is not None and dur and dur > 0 else None,
-                    "segment_coverage_ratio": round(min(1.0, covered / dur), 3) if dur and dur > 0 and covered > 0 else None,
-                    "effective_speech_coverage_ratio": (
-                        round(min(speech_sec, covered) / dur, 3)
-                        if speech_sec is not None and dur and dur > 0 and covered > 0
-                        else None
-                    ),
+                    **_coverage(segments, vad, speech_sec, dur),
+                    "accuracy_verified": False,
                     "transcribe_ms": t_ms,
                     "rtf": round((t_ms / 1000.0) / dur, 3) if dur and dur > 0 else None,
                     "avg_logprob": avg_lp,
@@ -464,6 +527,7 @@ def _recognize(audio, result, settings, language, custom, *, simplified_zh: bool
         result.error = ErrorInfo(code="no_transcript", message="Local speech recognition found no reliable speech.",
                                  hint="Use extract_keyframes with contact_sheet=true or OCR.")
         return result
+    result.asr_status = "ok"
     return fill_transcript(result, language, segments, local=True)
 
 
@@ -475,9 +539,11 @@ def get_transcript(
     transcript_fetcher: TranscriptFetcher | None = None, ytdlp_extract: Extract | None = None,
     subtitle_downloader: SubtitleDownloader | None = None,
     audio_downloader: AudioDownloader | None = None, asr_transcriber: AsrTranscriber | None = None,
-    prefer_muxed: bool = False, x_fetch_json: FetchJSON | None = None, asr_model: str | None = None,
+    _state=None, prefer_muxed: bool = False, x_fetch_json: FetchJSON | None = None, asr_model: str | None = None,
 ) -> TranscriptResult:
     result = TranscriptResult(ok=False, platform="unknown")
+    if _state:
+        _state.result = result
     try:
         settings = settings or Settings.from_env()
         if asr_model is not None:
@@ -515,6 +581,8 @@ def get_transcript(
     sub_fallback_code: str | None = None
     sub_warning_start = len(result.warnings)
     if prefer_subtitles:
+        if _state:
+            _state.stage = "subtitles"
         routing_ms = result.timings_ms["resolve_ms"]
         started = perf_counter()
         progress("subtitles start")
@@ -593,6 +661,8 @@ def get_transcript(
             target = result
         record_timings(target)
         result = target
+        if _state:
+            _state.result = result
         if result.ok or (result.error and (
             result.error.code in {"ssrf_blocked", "tls_error", "rate_limited", "not_found"} or
             (result.error.code == "auth_required" and "subtitle" not in result.error.message.lower())
@@ -618,9 +688,14 @@ def get_transcript(
     result.asr_status = "attempted"
     if asr_transcriber is None:
         try:
-            with stage(result, "import_ms"), _native_stdout_to_stderr():
-                _disable_asr_telemetry()
-                from faster_whisper import WhisperModel  # noqa: F401 - fail before media download
+            if _state:
+                _state.stage = "decode" if local else "download"
+                if find_spec("faster_whisper") is None:
+                    raise ImportError
+            else:
+                with stage(result, "import_ms"), _native_stdout_to_stderr():
+                    _disable_asr_telemetry()
+                    from faster_whisper import WhisperModel  # noqa: F401 - fail before media download
         except Exception as exc:
             result.error = _asr_error(exc, result, settings)
             if local and result.error.code != "timeout":
@@ -638,7 +713,10 @@ def get_transcript(
     simplified_zh = _is_simplified_chinese(preferred)
 
     def recognize(audio):
-        out = _recognize(audio, result, settings, language, asr_transcriber, simplified_zh=simplified_zh)
+        if _state and asr_transcriber is None:
+            out = _state.recognize(audio, settings, language, simplified_zh)
+        else:
+            out = _recognize(audio, result, settings, language, asr_transcriber, simplified_zh=simplified_zh)
         if out.ok and out.source == "local_asr" and sub_fallback_code:
             out.warnings[sub_warning_start:] = [
                 f"Public subtitles were unavailable ({sub_fallback_code}); transcribed locally via ASR (no cookies needed)."

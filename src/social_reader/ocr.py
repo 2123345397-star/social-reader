@@ -179,7 +179,7 @@ def _is_static_watermark(line: str) -> bool:
 
 
 def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, *,
-                max_workers: int = 2, debug: bool = False, frame_meta: dict | None = None):
+                max_workers: int = 2, debug: bool = False, frame_meta: dict | None = None, static_preview: bool = False):
     result.ocr_quality = "unavailable"
     if not executable:
         result.warnings.append("Install Tesseract and its language data or read the contact sheet directly.")
@@ -255,6 +255,8 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
 
     def read(frame):
         first = recognize(frame, "subtitle" if region == "auto" else region, "6")
+        if static_preview and not first[0]:
+            return (*first, region == "full")
         if region != "auto" or first[0] is None or (first[8] and "TSV" not in first[8]):
             return (*first, region == "full")
         # In auto mode, always scan full frame (PSM 6) so upper-half titles are never missed when bottom captions exist.

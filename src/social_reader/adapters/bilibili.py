@@ -234,6 +234,7 @@ def _public_view_fallback(
         tags=[tag] if tag else [],
         public_metrics=metrics,
         media_urls=media,
+        media_status="confirmed_av",
         warnings=[VIEW_FALLBACK_WARNING],
     )
 

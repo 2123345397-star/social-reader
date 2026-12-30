@@ -97,7 +97,7 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
     if any(term in reason for term in ("exceeds the size limit", "larger than max-filesize", "exceeds the 256 mb")):
         return ErrorInfo(
             code="too_large",
-            message=f"{label} video exceeds the 256 MB download size limit.",
+            message=f"{label} video exceeds the {settings.max_download_mb} MiB download size limit.",
             hint="Try a lower-resolution stream or a shorter clip.",
         )
     statuses = {value for cause in causes for value in (getattr(cause, "status", None), getattr(cause, "code", None),
@@ -242,6 +242,7 @@ def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str)
         tags=[tag for value in items(info.get("tags")) if (tag := text(value))],
         public_metrics=metrics,
         media_urls=media,
+        media_status="confirmed_av",
     )
 
 

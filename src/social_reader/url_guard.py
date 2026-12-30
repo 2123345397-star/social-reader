@@ -416,8 +416,9 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
                                   headers: dict[str, str], resolver: Resolver | None = None,
                                   client: httpx.Client | None = None, allow_fake_ip: bool = False,
                                   trust_env_proxy: bool = False, use_system_certs: bool = False,
-                                  proxy_url: str | None = None) -> Path:
+                                  proxy_url: str | None = None, max_download_bytes: int = MEDIA_LIMIT) -> Path:
     """Download a media URL supplied by the Douyin/X adapter, including rotating CDN hosts."""
+    limit = min(MEDIA_LIMIT, max_download_bytes)
     media_headers = {k: v for k, v in headers.items() if k.lower() in {"user-agent", "referer"}}
     max_attempts = 3 if client is None else 2
     for attempt in range(max_attempts):
@@ -446,15 +447,15 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
                     response.raise_for_status()
                     if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                         raise UrlGuardError("upstream_error", "The media response used an unexpected encoding.")
-                    if int(response.headers.get("Content-Length", 0)) > MEDIA_LIMIT:
-                        raise UrlGuardError("too_large", "The video exceeds the 256 MB download limit.",
+                    if int(response.headers.get("Content-Length", 0)) > limit:
+                        raise UrlGuardError("too_large", "The video exceeds the configured download limit.",
                                             "Try a lower-resolution stream or a shorter video.")
                     if destination.exists():
                         destination.unlink(missing_ok=True)
                     with destination.open("xb") as stream:
                         for chunk in response.iter_bytes(chunk_size=64 * 1024):
-                            if stream.tell() + len(chunk) > MEDIA_LIMIT:
-                                raise UrlGuardError("too_large", "The video exceeds the 256 MB download limit.",
+                            if stream.tell() + len(chunk) > limit:
+                                raise UrlGuardError("too_large", "The video exceeds the configured download limit.",
                                                     "Try a lower-resolution stream or a shorter video.")
                             stream.write(chunk)
                             downloaded(stream.tell())

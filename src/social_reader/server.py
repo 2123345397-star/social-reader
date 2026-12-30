@@ -23,13 +23,15 @@ from .url_guard import UrlGuardError, guarded_public_image_bytes
 
 mcp = FastMCP("social-reader")
 MAX_EMBEDDED_POST_IMAGES = 4
+_STRUCTURED = "structured_content" if "structured_content" in CallToolResult.model_fields else "structuredContent"
+_MIME = "mime_type" if "mime_type" in ImageContent.model_fields else "mimeType"
 
 
 def _tool_result(payload: dict[str, Any], media: Sequence[ImageContent | AudioContent] = ()) -> CallToolResult:
     compact_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return CallToolResult(
         content=[TextContent(type="text", text=compact_json), *media],
-        structuredContent=payload,
+        **{_STRUCTURED: payload},
     )
 
 
@@ -49,7 +51,7 @@ def _load_post_images(
                 trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
                 proxy_url=settings.proxy_for(platform),
             )
-            images.append(ImageContent(type="image", mimeType=mime, data=base64.b64encode(raw).decode("ascii")))
+            images.append(ImageContent(type="image", **{_MIME: mime}, data=base64.b64encode(raw).decode("ascii")))
         except UrlGuardError as exc:
             warnings.append(" ".join(filter(None, [f"Skipped embedding post image: {exc.message}", exc.hint])))
     if len(image_urls) > MAX_EMBEDDED_POST_IMAGES:
@@ -113,7 +115,7 @@ def get_transcript(
         result.warnings.append(
             f"Omitted {dropped} per-cue segments to save tokens; pass include_segments=true for timestamps."
         )
-    return _tool_result(result.model_dump(mode="json"))
+    return _tool_result(output_payload(result))
 
 
 @mcp.tool()
@@ -156,7 +158,7 @@ def extract_keyframes(
         try:
             paths = [Path(result.contact_sheet_path)] if result.contact_sheet_path else [Path(frame.path) for frame in result.frames]
             images = [
-                ImageContent(type="image", mimeType="image/jpeg", data=base64.b64encode(path.read_bytes()).decode("ascii"))
+                ImageContent(type="image", **{_MIME: "image/jpeg"}, data=base64.b64encode(path.read_bytes()).decode("ascii"))
                 for path in paths
             ]
         except OSError:
@@ -197,14 +199,14 @@ def extract_audio(
         try:
             raw = path.read_bytes()
             if len(raw) <= MAX_AUDIO_EMBED_BYTES:
-                blocks.append(AudioContent(type="audio", mimeType="audio/mpeg", data=base64.b64encode(raw).decode("ascii")))
+                blocks.append(AudioContent(type="audio", **{_MIME: "audio/mpeg"}, data=base64.b64encode(raw).decode("ascii")))
             else:
                 result.warnings.append(
                     f"Audio exceeds the {MAX_AUDIO_EMBED_BYTES // (1024 * 1024)} MB MCP embed limit; read audio_path directly."
                 )
         except OSError:
             result.warnings.append("The extracted audio file could not be read for embedding.")
-    return _tool_result(result.model_dump(mode="json"), blocks)
+    return _tool_result(output_payload(result), blocks)
 
 
 @mcp.tool()

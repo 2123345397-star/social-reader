@@ -12,7 +12,7 @@ KeyframePlatform = Platform | Literal["local"]
 SearchPlatform = Literal["douyin", "x"]
 SearchProvider = Literal["auto", "searxng", "api", "ddg", "bing", "sidecar"]
 SearchMediaType = Literal["any", "video", "image", "text"]
-SearchStatus = Literal["ok", "partial_success", "no_results", "provider_blocked", "invalid_input", "timeout"]
+SearchStatus = Literal["ok", "partial_success", "no_results", "no_upstream_coverage", "provider_blocked", "invalid_input", "timeout"]
 ErrorCode = Literal[
     "invalid_input",
     "unsupported_domain",
@@ -73,6 +73,8 @@ class ResolveResult(BaseModel):
     canonical_url: str | None = None
     title: str | None = None
     display_title: str | None = None
+    display_title_source: Literal["title", "text_content", "placeholder"] | None = None
+    media_status: Literal["confirmed_av", "confirmed_non_av", "unknown"] = "unknown"
     author: Author | None = None
     published_at: str | None = None
     text_content: str = ""
@@ -85,9 +87,12 @@ class ResolveResult(BaseModel):
 
     @model_validator(mode="after")
     def _fill_display_title(self) -> "ResolveResult":
+        if self.media_status == "unknown" and any(m.type in {"video", "audio"} for m in self.media_urls):
+            self.media_status = "confirmed_av"
         if self.display_title is None:
             if self.title:
                 self.display_title = self.title
+                self.display_title_source = "title"
             else:
                 candidate = self._derive_display_title()
                 if candidate:
@@ -102,6 +107,7 @@ class ResolveResult(BaseModel):
                 continue
             if not _WORD_OR_CJK_RE.search(cleaned):
                 continue
+            self.display_title_source = "text_content"
             return cleaned if len(cleaned) <= 120 else cleaned[:117].rstrip() + "..."
         if self.ok and (self.author or self.media_urls or self.published_at):
             who = (self.author.name or (f"@{self.author.handle}" if self.author.handle else None)) if self.author else None
@@ -110,6 +116,7 @@ class ResolveResult(BaseModel):
             date = self.published_at[:10] if self.published_at and len(self.published_at) >= 10 else None
             parts = [p for p in (who, f"{self.platform} {kind}", date) if p]
             if parts:
+                self.display_title_source = "placeholder"
                 return " - ".join(parts)
         return None
 
@@ -135,8 +142,8 @@ class MediaResult(BaseModel):
 
 
 class TranscriptResult(MediaResult):
-    subtitle_status: str = Field(default="skipped", exclude=True)
-    asr_status: str = Field(default="skipped", exclude=True)
+    subtitle_status: str = "skipped"
+    asr_status: str = "skipped"
     ok: bool = True
     platform: KeyframePlatform
     id: str | None = None
@@ -295,6 +302,23 @@ class SearchResult(BaseModel):
     error: ErrorInfo | None = None
 
 
+_SIGNED_URL = re.compile(
+    r"https?://[^\s?#]+[?#](?=[^\s]*\b(?:sig(?:nature)?|lsig|sign|token|access_token|auth_key|"
+    r"api[_-]?key|x-amz-signature|x-goog-signature|wssecret|wstime|deadline|expires?)=)\S+", re.I,
+)
+
+
+def _redact_signed_urls(value):
+    # Keep original URLs available for guarded downloads, never serialize credentials.
+    if isinstance(value, str) and "://" in value:
+        return _SIGNED_URL.sub("[signed URL omitted]", value)
+    if isinstance(value, dict):
+        return {k: _redact_signed_urls(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_signed_urls(v) for v in value]
+    return value
+
+
 def output_payload(result, lean=False):
     payload = result.model_dump(mode="json", exclude_none=lean)
     if lean:
@@ -305,4 +329,4 @@ def output_payload(result, lean=False):
                     frame.pop(key, None)
                 if frames.get("ocr_text"):
                     frame.pop("ocr_text", None)
-    return payload
+    return _redact_signed_urls(payload)

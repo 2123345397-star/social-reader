@@ -37,6 +37,9 @@ class Settings:
     total_timeout_sec: float = 90.0
     resolve_timeout_sec: float = 15.0
     subtitles_timeout_sec: float = 20.0
+    keyframes_reserve_sec: float | None = None
+    preview_max_height: int = 720
+    max_download_mb: int = 256
     cloud_mode: bool = False
     max_redirects: int = 5
     user_agent: str = f"social-reader/{__version__}"
@@ -72,6 +75,12 @@ class Settings:
     def __post_init__(self) -> None:
         if not math.isfinite(self.media_cache_ttl_sec) or self.media_cache_ttl_sec < 0:
             object.__setattr__(self, "media_cache_ttl_sec", 0.0)
+        if self.keyframes_reserve_sec is not None and (
+            not math.isfinite(self.keyframes_reserve_sec) or self.keyframes_reserve_sec < 0
+        ):
+            object.__setattr__(self, "keyframes_reserve_sec", None)
+        object.__setattr__(self, "preview_max_height", max(144, min(2160, self.preview_max_height)))
+        object.__setattr__(self, "max_download_mb", max(1, min(256, self.max_download_mb)))
         if self.cloud_mode:
             object.__setattr__(self, "trust_env_proxy", True)
             object.__setattr__(self, "use_system_certs", True)
@@ -128,6 +137,10 @@ class Settings:
         object.__setattr__(self, "timeout_sec", max(0.1, timeout))
         object.__setattr__(self, "max_redirects", min(10, max(1, self.max_redirects)))
 
+    @property
+    def max_download_bytes(self):
+        return self.max_download_mb * 1024 * 1024
+
     def proxy_for(self, platform: str) -> str | None:
         if platform in {"douyin", "x", "bilibili", "youtube"}:
             return getattr(self, f"{platform}_proxy")
@@ -172,6 +185,12 @@ class Settings:
             ocr_max_workers = int(env.get("SOCIAL_READER_OCR_MAX_WORKERS", "2"))
         except ValueError:
             ocr_max_workers = 2
+        def numeric(name, cast, default):
+            try:
+                return cast(env.get("SOCIAL_READER_" + name, ""))
+            except ValueError:
+                return default
+
         cert_setting = env.get("SOCIAL_READER_USE_SYSTEM_CERTS", "").strip().lower()
         return cls(
             douyin_api_base_url=env.get("DOUYIN_API_BASE_URL"),
@@ -192,6 +211,9 @@ class Settings:
             allow_fake_ip=env.get("SOCIAL_READER_ALLOW_FAKE_IP", "").strip().lower() in TRUTHY,
             trust_env_proxy=env.get("SOCIAL_READER_TRUST_ENV_PROXY", "").strip().lower() in TRUTHY,
             use_system_certs=cert_setting in TRUTHY if cert_setting else any(env.get(key) for key in CA_ENV),
+            keyframes_reserve_sec=numeric("KEYFRAMES_RESERVE_SEC", float, None),
+            preview_max_height=numeric("PREVIEW_MAX_HEIGHT", int, 720),
+            max_download_mb=numeric("MAX_DOWNLOAD_MB", int, 256),
             timeout_sec=timeout,
             total_timeout_sec=total_timeout,
             resolve_timeout_sec=resolve_timeout,

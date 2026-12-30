@@ -31,13 +31,17 @@ from social_reader.server import mcp, resolve_link
 from social_reader.url_guard import UrlGuardError
 
 SCHEMA_KEYS = {
-    "ok", "platform", "id", "canonical_url", "title", "display_title", "author", "published_at", "text_content",
+    "ok", "platform", "id", "canonical_url", "title", "display_title", "display_title_source", "media_status", "author", "published_at", "text_content",
     "tags", "public_metrics", "timings_ms", "media_urls", "auth_mode_used", "warnings", "error",
 }
 
 
 def _structured(result):
     return getattr(result, "structuredContent", None) or getattr(result, "structured_content", None)
+
+
+def _mime(block):
+    return getattr(block, "mime_type", None) or getattr(block, "mimeType", None)
 
 
 def _is_error(result) -> bool:
@@ -226,13 +230,13 @@ def test_keyframe_multimodal_result(tmp_path, monkeypatch, include_images):
                                                            "include_images": include_images}))
     assert isinstance(reply, CallToolResult)
     assert isinstance(reply.content[0], TextContent)
-    assert json.loads(reply.content[0].text) == reply.structuredContent == result.model_dump(mode="json")
+    assert json.loads(reply.content[0].text) == _structured(reply) == result.model_dump(mode="json")
     assert len(reply.content) == (2 if include_images else 1)
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    assert encoded not in json.dumps(reply.structuredContent)
+    assert encoded not in json.dumps(_structured(reply))
     if include_images:
         assert isinstance(reply.content[1], ImageContent)
-        assert reply.content[1].mimeType == "image/jpeg" and reply.content[1].data == encoded
+        assert _mime(reply.content[1]) == "image/jpeg" and reply.content[1].data == encoded
 
 
 def test_resolve_link_embeds_post_images_when_requested(monkeypatch):
@@ -249,9 +253,9 @@ def test_resolve_link_embeds_post_images_when_requested(monkeypatch):
     reply = asyncio.run(mcp.call_tool("resolve_link", {"url_or_text": "https://x.com/a/status/123", "include_images": True}))
     assert isinstance(reply, CallToolResult)
     assert len(reply.content) == 2
-    assert isinstance(reply.content[1], ImageContent) and reply.content[1].mimeType == "image/jpeg"
+    assert isinstance(reply.content[1], ImageContent) and _mime(reply.content[1]) == "image/jpeg"
     encoded = base64.b64encode(jpeg).decode("ascii")
-    assert reply.content[1].data == encoded and encoded not in json.dumps(reply.structuredContent)
+    assert reply.content[1].data == encoded and encoded not in json.dumps(_structured(reply))
 
 
 def test_extract_keyframes_contact_sheet_embeds_single_image(tmp_path, monkeypatch):
@@ -271,8 +275,8 @@ def test_extract_keyframes_contact_sheet_embeds_single_image(tmp_path, monkeypat
     assert isinstance(reply, CallToolResult)
     assert len(reply.content) == 2
     assert isinstance(reply.content[1], ImageContent)
-    assert reply.structuredContent["contact_sheet_path"] == str(sheet)
-    assert len(reply.structuredContent["frames"]) == 4
+    assert _structured(reply)["contact_sheet_path"] == str(sheet)
+    assert len(_structured(reply)["frames"]) == 4
 
 
 @pytest.mark.parametrize("include_audio", [True, False])
@@ -292,13 +296,13 @@ def test_extract_audio_multimodal_result(tmp_path, monkeypatch, include_audio):
         mcp.call_tool("extract_audio", {"url_or_local_path": "clip.mp4", "include_audio": include_audio})
     )
     assert isinstance(reply, CallToolResult)
-    assert json.loads(reply.content[0].text) == reply.structuredContent == result.model_dump(mode="json")
+    assert json.loads(reply.content[0].text) == _structured(reply) == result.model_dump(mode="json")
     encoded = base64.b64encode(mp3.read_bytes()).decode("ascii")
-    assert encoded not in json.dumps(reply.structuredContent)
+    assert encoded not in json.dumps(_structured(reply))
     assert len(reply.content) == (2 if include_audio else 1)
     if include_audio:
         assert isinstance(reply.content[1], AudioContent)
-        assert reply.content[1].mimeType == "audio/mpeg" and reply.content[1].data == encoded
+        assert _mime(reply.content[1]) == "audio/mpeg" and reply.content[1].data == encoded
 
 
 def test_mcp_token_saving_defaults(tmp_path, monkeypatch):
@@ -315,13 +319,13 @@ def test_mcp_token_saving_defaults(tmp_path, monkeypatch):
         ),
     )
     compact = asyncio.run(mcp.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3"}))
-    assert compact.structuredContent["full_text"] == "hello world"
-    assert compact.structuredContent["segments"] == []
-    assert any("include_segments=true" in w for w in compact.structuredContent["warnings"])
+    assert _structured(compact)["full_text"] == "hello world"
+    assert _structured(compact)["segments"] == []
+    assert any("include_segments=true" in w for w in _structured(compact)["warnings"])
     assert "\n" not in compact.content[0].text and '": ' not in compact.content[0].text
 
     verbose = asyncio.run(mcp.call_tool("get_transcript", {"url_or_id": "yt:Ab1_CD2-ef3", "include_segments": True}))
-    assert len(verbose.structuredContent["segments"]) == 1
+    assert len(_structured(verbose)["segments"]) == 1
 
     # 2. extract_keyframes defaults contact_sheet=True
     seen_kf = {}

@@ -156,7 +156,8 @@ def _collect_media(tweet: dict, by_url: dict[str, MediaItem]) -> None:
         ("image", items(media.get("photos"))),
         ("video", items(media.get("videos"))),
         ("video", items(media.get("gifs"))),
-        ("video", external),
+        ("audio", items(media.get("audio"))),
+        ("unknown", external),
         ("unknown", items(media.get("all"))),
     )
     for kind, entries in groups:
@@ -169,6 +170,8 @@ def _collect_media(tweet: dict, by_url: dict[str, MediaItem]) -> None:
                 "photo": "image", "image": "image", "video": "video", "gif": "video",
                 "animated_gif": "video", "audio": "audio",
             }.get(text(item.get("type")), kind)
+            if entries is external or item.get("type") == "unknown":
+                media_type = "unknown"
             duration = number(item.get("duration"))
             duration_ms = number(item.get("duration_ms"))
             dur_val = duration if duration is not None else (duration_ms / 1000 if duration_ms is not None else None)
@@ -358,8 +361,9 @@ def resolve_x(
         },
         media_urls=_media(tweet),
     )
+    thread_posts = []
     if include_thread:
-        context, thread_posts = "", []
+        context = ""
         for path in (f"/2/thread/{tweet_id}", f"/2/status/{tweet_id}"):
             try:
                 status, payload = fetch(path)
@@ -380,6 +384,16 @@ def resolve_x(
             result.media_urls = list(media_by_url.values())
         else:
             result.warnings.append("FxEmbed v2 did not return thread or reply context. The original post is included.")
+    if any(m.type in {"video", "audio"} for m in result.media_urls):
+        result.media_status = "confirmed_av"
+    elif not any(m.type == "unknown" for m in result.media_urls) and not any(
+        p.get("card") or record(p.get("media")).get("external") or
+        (p.get("media") and not isinstance(p["media"], dict)) or
+        any(record(p.get("media")).get(k) for k in ("videos", "gifs", "audio", "card")) or
+        any(record(m).get("type") == "unknown" for m in items(record(p.get("media")).get("all")))
+        for p in (tweet, quote, *thread_posts)
+    ):
+        result.media_status = "confirmed_non_av"
     return result
 
 
@@ -471,6 +485,7 @@ def download_x_video(
         try:
             return guarded_public_media_download(
                 media.url, target, timeout=settings.timeout_sec, max_redirects=settings.max_redirects,
+                max_download_bytes=settings.max_download_bytes,
                 headers={"User-Agent": settings.user_agent, "Referer": "https://x.com/"},
                 client=client, resolver=resolver, allow_fake_ip=settings.allow_fake_ip,
                 trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,

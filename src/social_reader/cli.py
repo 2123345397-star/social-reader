@@ -5,7 +5,8 @@ import os
 import subprocess
 import sys
 from collections.abc import Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from importlib import import_module
@@ -16,7 +17,8 @@ from urllib.request import getproxies_environment
 from . import __version__
 from .adapters import resolve_link
 from .audio import extract_audio
-from ._deadline import budget, operation, progress, remaining, timeout_error
+from ._deadline import budget, operation, progress, remaining, run_with_timeout, timeout_error
+from ._asr_worker import TranscriptState
 from ._media_cache import remember_lookup
 from .config import CA_ENV, Settings
 from .keyframes import _binary, extract_keyframes
@@ -68,6 +70,7 @@ def _build_parser() -> argparse.ArgumentParser:
     read.add_argument("--no-transcript", action="store_true")
     read.add_argument("--keyframes", action="store_true")
     read.add_argument("--keyframes-on-no-speech", action="store_true", help="Sample if transcription fails.")
+    read.add_argument("--keyframes-reserve", type=_seconds, help="Reserve seconds for visual fallback.")
     _speech_options(read)
     _frame_options(read, sheet=True)
     p_search = sub.add_parser("search", help="Search public Douyin or X posts via login-free 3-layer discovery.")
@@ -81,6 +84,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--media-type", choices=("any", "video", "image", "text"), default="any", help="Filter search hits by media type (default any).")
 
     doctor = sub.add_parser("doctor", help="Check local tools and sanitized cloud settings.")
+    doctor.add_argument("--test-search", action="store_true", help="Probe configured search providers.")
     for command in (p_resolve, p_transcript, p_frames, p_audio, read, p_search, doctor):
         command.add_argument("--cloud", action="store_true", help="Trust environment proxies and system CAs.")
         command.add_argument("--allow-fake-ip", action="store_true", help="Trust Fake-IP DNS in 198.18.0.0/15.")
@@ -112,6 +116,9 @@ def _speech_options(p_transcript):
 
 
 def _frame_options(p_frames, sheet=False):
+    p_frames.add_argument("--max-height", type=int, help="Preview download height (144-2160).")
+    p_frames.add_argument("--max-download-mb", type=int, help="Media download limit in MiB (1-256).")
+    p_frames.add_argument("--fast-visual", action="store_true", help="Sample fewer short-clip frames and skip duplicate OCR.")
     p_frames.add_argument("--count", type=int, default=6, help="Number of frames to sample (1-12, default 6).")
     p_frames.add_argument("--max-width", type=int, default=1024, help="Maximum frame/sheet width in px (128-2048).")
     p_frames.add_argument("--start", type=float, default=None, help="Optional window start in seconds.")
@@ -132,35 +139,57 @@ def main(argv: Sequence[str] | None = None) -> int:
             pass
 
     args = _build_parser().parse_args(argv)
-    # Retain the JSON stream even if a native library is still holding fd 1 at expiry.
     args.console = argv is None
-    output = os.fdopen(os.dup(1), "w", encoding="utf-8") if args.console else sys.stdout
     try:
         settings = Settings.from_env()
         overrides = {key: value for key, value in {
             "timeout_sec": getattr(args, "timeout", None), "total_timeout_sec": getattr(args, "total_timeout", None),
             "resolve_timeout_sec": getattr(args, "resolve_timeout", None),
             "subtitles_timeout_sec": getattr(args, "subtitles_timeout", None),
+            "keyframes_reserve_sec": getattr(args, "keyframes_reserve", None),
+            "preview_max_height": getattr(args, "max_height", None),
+            "max_download_mb": getattr(args, "max_download_mb", None),
             "cloud_mode": args.cloud, "allow_fake_ip": args.allow_fake_ip,
-        }.items() if value}
+        }.items() if value is not None and value is not False}
+        if args.command == "read" and args.fast and args.max_height is None:
+            overrides["preview_max_height"] = min(480, settings.preview_max_height)
         settings = replace(settings, **overrides)
         args.settings = settings
         if args.command == "doctor":
             with _native_stdout_to_stderr():
-                payload = _doctor(settings)
+                payload = _doctor(settings, args.test_search)
         else:
-            with budget(settings.total_timeout_sec, args.progress):
+            with budget(settings.total_timeout_sec, args.progress), _native_stdout_to_stderr():
                 result = _execute(args)
             payload = output_payload(result, getattr(args, "lean", False))
     except (OSError, ValueError):
         payload = {"ok": False, "error": {"code": "invalid_input", "message": "Check social-reader settings."}}
-    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), file=output, flush=True)
-    if args.console:
-        output.close()
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
     return 0 if payload["ok"] else 1
 
 
-def _doctor(settings):
+def _probe_search(name, settings):
+    from .search.providers import search_api, search_searxng, search_sidecar
+
+    def probe():
+        if name.startswith("sidecar:"):
+            return search_sidecar(name.split(":")[1], "test", 1, settings)
+        provider = search_searxng if name == "searxng" else search_api
+        return provider("site:x.com test", 1, settings)
+
+    started = perf_counter()
+    code = None
+    try:
+        run_with_timeout(probe, min(5, settings.timeout_sec), "search")
+    except UrlGuardError as exc:
+        code = exc.code
+    except Exception:
+        code = "upstream_error"
+    return dict(configured=True, tested=True, ok=code is None, latency_ms=round((perf_counter() - started) * 1000),
+                error_code=code, hint="Check provider access, credentials and connectivity." if code else None)
+
+
+def _doctor(settings, test_search=False):
     tools = {}
     for name in ("ffmpeg", "ffprobe", "tesseract"):
         path = _binary(name, getattr(settings, name + "_path"))
@@ -234,34 +263,48 @@ def _doctor(settings):
             "Configure SOCIAL_READER_SEARXNG_URL or SOCIAL_READER_SEARCH_API_KEY for reliable cloud search."
         ),
     }
+    if test_search:
+        search_info["probes"] = {name: _probe_search(name, settings) for name in configured_search}
     return dict(ok=True, version=__version__, python=sys.version.split()[0], **tools, asr=packages, network=network, search=search_info)
+
+
+def _speech_budget(args):
+    if args.command != "read" or not (args.keyframes or args.ocr or args.keyframes_on_no_speech):
+        return nullcontext()
+    rem = remaining()
+    reserve = args.settings.keyframes_reserve_sec
+    if reserve is None:
+        reserve = min(25, rem * .28) if rem > 10 else 0
+    return budget(rem - min(reserve, rem * .8)) if reserve else nullcontext()
 
 
 def _call(args, name, func, timings, *, context=None):
     started = perf_counter()
     progress(f"{name} start")
 
-    def invoke():
-        with _native_stdout_to_stderr():
-            return func()
+    state = TranscriptState() if args.console and name == "transcript" else None
+    if state:
+        args.transcript_state = state
 
     try:
-        with operation(name, check_after=False):
+        with operation(name, check_after=False), (_speech_budget(args) if name == "transcript" else nullcontext()):
             if args.console:
-                # Native inference and DNS may ignore socket timeouts. Only the one-shot
-                # executable may abandon a call. Never leave work running in a library host.
+                # A one-shot CLI can abandon blocked DNS, but must reap ASR first.
                 future = Future()
 
                 def run():
                     try:
-                        future.set_result(invoke())
+                        future.set_result(func())
                     except BaseException as exc:
                         future.set_exception(exc)
 
                 Thread(target=copy_context().run, args=(run,), daemon=True).start()
-                result = future.result(timeout=remaining())
+                # Timed waits can wake slightly early on Windows.
+                while not future.done():
+                    wait([future], timeout=remaining())
+                result = future.result()
             else:
-                result = invoke()
+                result = func()
             if result.ok:
                 remaining()
     except Exception as exc:
@@ -275,7 +318,9 @@ def _call(args, name, func, timings, *, context=None):
                 error = ErrorInfo(stage=name, code="upstream_error", message=f"Could not complete {name} ({type(exc).__name__}).")
             elif not error.stage:
                 error.stage = name
-        if name == "search":
+        if state and state.result is not None and error.code == "timeout":
+            result = state.timeout()
+        elif name == "search":
             result = SearchResult(
                 ok=False,
                 platform=getattr(args, "platform", "douyin"),
@@ -300,6 +345,10 @@ def _call(args, name, func, timings, *, context=None):
     if not result.ok:
         code = result.error.code if result.error else "failed"
         if code == "timeout":
+            if name == "transcript" and result.asr_status == "attempted":
+                result.asr_status = "timeout"
+                if result.error.stage in (None, "transcript"):
+                    result.error.stage = state.stage if state else "asr"
             result.error.stage = result.error.stage or name
             if hasattr(result, "timeout_stage"):
                 result.timeout_stage = result.error.stage
@@ -328,8 +377,10 @@ def _execute(args):
                 remember_lookup("cover", post.canonical_url, args.settings, "youtube", cover)
         source = post.canonical_url if post.ok and post.canonical_url else args.url_or_text
         blocked = post.error and post.error.code in {"ssrf_blocked", "tls_error", "auth_required", "rate_limited", "not_found"}
-        x_non_av = bool(post.ok and post.platform == "x" and not any(m.type in {"video", "audio"} for m in post.media_urls))
-        speech = None if args.no_transcript or blocked or x_non_av else _call(args, "transcript", lambda: _speech(args, source), timings, context=post if post.ok else None)
+        x_non_av = post.ok and post.platform == "x" and post.media_status == "confirmed_non_av"
+        speech = None
+        if not (args.no_transcript or blocked or x_non_av):
+            speech = _call(args, "transcript", lambda: _speech(args, source), timings, context=post if post.ok else None)
         frames = None
         want_keyframes = bool(args.keyframes or args.ocr or (args.keyframes_on_no_speech and speech is not None and not speech.ok))
         if not blocked and not x_non_av and want_keyframes:
@@ -395,8 +446,7 @@ def _read_result(args, post, speech, frames, timings):
     reliable_tr = bool(
         transcript and (
             speech.source == "subtitles"
-            or (tr_quality == "high")
-            or (tr_quality == "medium" and not is_tiny)
+            or (tr_quality in {"high", "medium"} and not is_tiny)
         )
     )
     visual_avail = bool(visual or (nonvideo and image))
@@ -429,6 +479,7 @@ def _read_result(args, post, speech, frames, timings):
             "Transcript came from low-confidence or fast tiny ASR; consider re-running with --asr-model base/small or inspecting keyframes."
         )
     if transcript and speech.source == "local_asr":
+        quality_summary["accuracy_verified"] = False
         quality_summary["transcript_accuracy_note"] = (
             "Local ASR confidence reflects model certainty, not guaranteed factual/terminology accuracy; "
             "re-run with --asr-model base/small or verify technical terms when precision is critical."
@@ -459,6 +510,7 @@ def _speech(args, source):
         prefer_subtitles=not args.no_subtitles,
         languages=args.languages,
         allow_local_asr=args.asr,
+        **({"_state": args.transcript_state} if args.console else {}),
         **({"prefer_muxed": True} if args.command == "read" and args.asr and
            (args.keyframes or args.ocr or args.keyframes_on_no_speech) else {}),
         **({"asr_model": chosen_model} if chosen_model is not None else {}),
@@ -477,6 +529,7 @@ def _frames(args, source):
     return extract_keyframes(
         source,
         count=args.count,
+        **({"fast_visual": True} if args.fast_visual else {}),
         max_width=args.max_width,
         start_sec=args.start,
         end_sec=args.end,
