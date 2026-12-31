@@ -124,6 +124,30 @@ for (const button of all('.copy')) {
 
 const video = one('video')
 const strip = one('.strip')
+let clip
+async function seek(t) {
+  video.pause()
+  // Some static hosts ignore byte ranges. Buffer the 300 KB sample on the
+  // first thumbnail click so an early seek works there, too.
+  if (!video.seekable.length || video.seekable.end(0) < t) {
+    clip ??= fetch(video.src).then(r => {
+      if (!r.ok) throw new Error(r.status)
+      return r.blob()
+    }).then(blob => URL.createObjectURL(blob)).catch(() => video.src)
+    const src = await clip
+    if (src !== video.src) video.src = src
+  }
+  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+    video.currentTime = t
+  } else {
+    video.onloadedmetadata = () => {
+      video.onloadedmetadata = null
+      video.currentTime = t
+    }
+    video.preload = 'auto'
+  }
+}
+
 // The CLI output is a 3 × 2 contact sheet of 336 × 190 tiles, with 4px gutters.
 for (const t of [1, 3, 5, 7, 9, 11]) {
   const button = document.createElement('button')
@@ -133,12 +157,7 @@ for (const t of [1, 3, 5, 7, 9, 11]) {
   button.setAttribute('aria-pressed', 'false')
   button.appendChild(document.createElement('span')).textContent = '0:' + String(t).padStart(2, '0')
   button.onclick = () => {
-    video.pause()
-    if (video.readyState === 0 && video.preload === 'none') {
-      video.preload = 'auto'
-      video.load()
-    }
-    video.currentTime = t
+    seek(t)
     pick(strip,button)
   }
   strip.appendChild(button)
