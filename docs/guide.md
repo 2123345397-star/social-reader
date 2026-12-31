@@ -131,4 +131,4 @@ uv sync --dev --frozen
 uv run --frozen pytest -q
 ```
 
-For a stdio client pointed at a checkout, use `uv --directory /absolute/path/to/social-reader run --frozen social-reader-mcp`. The product page is static HTML, CSS and JavaScript in `docs/`. Its silent clip and contact sheet are local assets. It runs no social requests or MCP server in the browser.
+For a stdio client pointed at a checkout, use `uv --directory /absolute/path/to/social-reader run --frozen social-reader-mcp`. The [product page](https://2123345397-star.github.io/social-reader/) is static HTML, CSS and JavaScript. It makes no requests to social platforms. To update the site, edit `docs/index.html` and `docs/site/` on `main`, then publish those two paths alongside `.nojekyll` at the root of the `gh-pages` branch.

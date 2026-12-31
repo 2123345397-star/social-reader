@@ -35,7 +35,8 @@ social-reader = "social_reader.cli:main"
 social-reader-mcp = "social_reader.server:main"
 
 [project.urls]
-Homepage = "https://github.com/2123345397-star/social-reader"
+Homepage = "https://2123345397-star.github.io/social-reader/"
+Documentation = "https://github.com/2123345397-star/social-reader/blob/main/docs/guide.md"
 Repository = "https://github.com/2123345397-star/social-reader"
 Issues = "https://github.com/2123345397-star/social-reader/issues"
 Changelog = "https://github.com/2123345397-star/social-reader/blob/main/CHANGELOG.md"

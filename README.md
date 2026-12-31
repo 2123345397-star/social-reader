@@ -1,5 +1,5 @@
 <div align="center">
-  <a href="#six-frames-one-glance">
+  <a href="https://2123345397-star.github.io/social-reader/?lang=en#demo">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/reader-dark.webp">
       <img src="assets/reader-light.webp" width="100%" alt="Social Reader — jump to the six-frame demo">
@@ -8,7 +8,7 @@
   <h3>Give your AI agent more than a link.</h3>
   <p>Read public posts, transcripts and video frames from <strong>X, YouTube, Bilibili and Douyin</strong>.<br>
   Run locally from the command line or connect an agent over MCP. No browser required.</p>
-  <p><a href="README.zh-CN.md"><strong>简体中文</strong></a> · <a href="#get-started">Install</a> · <a href="#connect-an-agent">MCP</a> · <a href="docs/guide.md">Guide</a></p>
+  <p><a href="README.zh-CN.md"><strong>简体中文</strong></a> · <a href="https://2123345397-star.github.io/social-reader/?lang=en">Website</a> · <a href="#get-started">Install</a> · <a href="#connect-an-agent">MCP</a> · <a href="docs/guide.md">Guide</a></p>
 </div>
 
 ## Get started
@@ -32,7 +32,7 @@ social-reader resolve "https://x.com/jack/status/20" --lean
 
 When the question is *“When did the balloon clear the ridge?”*, a transcript won't help. Social Reader sampled this silent, 12-second clip at 1, 3, 5, 7, 9 and 11 seconds and tiled the results into one JPEG.
 
-[![Six frames from dawn.mp4 showing a hot air balloon rising above the mountains at sunrise](docs/site/frames.jpg)](docs/site/dawn.mp4?raw=true)
+[![Six frames from dawn.mp4 showing a hot air balloon rising above the mountains at sunrise](docs/site/frames.jpg)](https://2123345397-star.github.io/social-reader/?lang=en#demo)
 
 [Download the sample](docs/site/dawn.mp4?raw=true), install [FFmpeg](https://ffmpeg.org/download.html), then run this in the download folder. Open the file at `contact_sheet_path` in the returned JSON.
 

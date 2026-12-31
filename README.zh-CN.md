@@ -1,5 +1,5 @@
 <div align="center">
-  <a href="#12-秒六帧看完">
+  <a href="https://2123345397-star.github.io/social-reader/?lang=zh#demo">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/reader-dark.webp">
       <img src="assets/reader-light.webp" width="100%" alt="Social Reader · 查看六帧演示">
@@ -8,7 +8,7 @@
   <h3>一条链接，读懂声画。</h3>
   <p>让 AI 读取<strong>抖音、B 站、X 和 YouTube</strong> 的公开帖文、视频字幕与关键画面。<br>
   命令行或 MCP 均可使用，无需浏览器。</p>
-  <p><a href="README.md"><strong>English</strong></a> · <a href="#快速开始">安装</a> · <a href="#接入智能体">接入</a> · <a href="docs/guide.md">指南</a></p>
+  <p><a href="README.md"><strong>English</strong></a> · <a href="https://2123345397-star.github.io/social-reader/?lang=zh">官网</a> · <a href="#快速开始">安装</a> · <a href="#接入智能体">接入</a> · <a href="docs/guide.md">指南</a></p>
 </div>
 
 ## 快速开始
@@ -32,7 +32,7 @@ social-reader resolve "https://x.com/jack/status/20" --lean
 
 热气球什么时候飞过了山脊？这段短片没有声音，字幕回答不了这个问题。Social Reader 在第 1、3、5、7、9、11 秒各取一帧，拼出下面这张图。
 
-[![从黎明到日出，热气球逐渐升至山脊上方的六帧拼图](docs/site/frames.jpg)](docs/site/dawn.mp4?raw=true)
+[![从黎明到日出，热气球逐渐升至山脊上方的六帧拼图](docs/site/frames.jpg)](https://2123345397-star.github.io/social-reader/?lang=zh#demo)
 
 [下载示例短片](docs/site/dawn.mp4?raw=true)，安装 [FFmpeg](https://ffmpeg.org/download.html)，然后在短片所在目录运行下面的命令。返回的 JSON 中，`contact_sheet_path` 就是拼图路径。
 
