@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Social Reader · 让 AI 读懂链接里的声画</title>
+  <meta name="description" content="Read public posts, transcripts and keyframes from X, YouTube, Bilibili and Douyin via CLI or MCP. 为 AI 助手提取公开帖文、字幕、关键帧和音频。">
+  <meta property="og:title" content="Social Reader">
+  <meta property="og:description" content="Read beyond the link. A local CLI and MCP server for public posts, speech and video frames.">
+  <meta property="og:image" content="https://raw.githubusercontent.com/2123345397-star/social-reader/main/assets/reader-light.webp">
+  <link rel="icon" type="image/svg+xml" href="site/mark.svg">
+  <link rel="stylesheet" href="site/style.css">
+  <script src="site/app.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#content" data-en="Skip to content">跳到正文</a>
+  <header>
+    <nav class="wrap">
+      <a class="brand" href="#top"><img width="29" height="29" src="site/mark.svg" alt="">Social Reader</a>
+      <a href="#demo" class="wide" data-en="Demo">演示</a>
+      <a href="#tools" class="wide" data-en="Tools">工具</a>
+      <a href="https://github.com/2123345397-star/social-reader" class="wide">GitHub ↗</a>
+      <button id="language" hidden lang="en">English</button>
+      <a href="#setup" class="pill small" data-en="Get started">开始使用</a>
+    </nav>
+  </header>
+  <main id="content">
+    <section class="hero">
+      <h1 data-en="Read beyond the link.">一条链接，读懂声画。</h1>
+      <p class="intro" data-en="Give your AI agent the post, the transcript and the frames from X, YouTube, Bilibili and Douyin.">让 AI 助手直接读取抖音、B 站、X 和 YouTube 的公开帖文、视频字幕与关键画面。</p>
+      <div class="actions">
+        <a class="pill" href="#setup" data-en="Get started">开始使用</a>
+        <a class="watch" href="#demo"><span data-en="Try the demo">体验演示</span>
+          <svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="1.7" fill="none"/><path fill="currentColor" d="M10 7.3v9.4l7-4.7z"/></svg>
+        </a>
+      </div>
+      <a class="art" href="#demo">
+        <picture>
+          <source media="(prefers-color-scheme:dark)" srcset="site/night.webp">
+          <img src="site/day.webp" width="1921" height="819" fetchpriority="high" alt="查看关键帧演示" data-alt="Explore the keyframe demo">
+        </picture>
+      </a>
+      <p class="spec">CLI <i></i> MCP <i></i> Python 3.11+ <i></i> MIT</p>
+    </section>
+
+    <section id="demo" class="chapter">
+      <div class="wrap">
+        <div class="headline">
+          <div>
+            <p class="label" data-en="Keyframes">关键帧</p>
+            <h2 data-en="12 seconds in six frames.">12 秒，六帧看完。</h2>
+          </div>
+          <p data-en="Social Reader sampled this silent clip every two seconds. Pick a frame to jump to that moment.">这段无声短片由 Social Reader 每两秒抽取一帧。点选任意一帧，回到视频里的那一刻。</p>
+        </div>
+        <figure>
+          <video controls playsinline muted preload="none" width="768" height="432" poster="site/poster.jpg" src="site/dawn.mp4" aria-label="一只热气球飞过日出时的群山，无声短片。" data-label="A hot air balloon crosses the mountains at sunrise. Silent film."></video>
+          <div class="strip" role="group" aria-label="跳转到采样时间" data-label="Jump to a sampled frame" hidden></div>
+          <noscript><img width="1024" height="392" src="site/frames.jpg" alt="热气球在日出时升起的六帧拼图"></noscript>
+          <figcaption>
+            <a href="site/dawn.mp4" download="dawn.mp4" data-en="Download clip ↓">下载原片 ↓</a>
+            <a href="site/frames.jpg" download="frames.jpg" data-en="Download contact sheet ↓">下载拼图 ↓</a>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="chapter" id="tools">
+      <div class="wrap">
+        <p class="label" data-en="CLI and MCP">CLI 与 MCP</p>
+        <h2 data-en="Ask for just what you need.">只读你需要的部分。</h2>
+        <div class="toolgrid">
+          <div id="choices" class="choices" role="group" aria-label="选择工具" data-label="Choose a tool">
+            <button data-tool="resolve" aria-pressed="false">
+              <svg viewBox="0 0 24 24"><path d="M5 6h14M5 12h14M5 18h9"/></svg><span data-en="Posts">帖文</span>
+            </button>
+            <button data-tool="transcript" aria-pressed="false">
+              <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="M6 11h2m4 0h6M6 15h8m3 0h1"/></svg><span data-en="Speech">字幕</span>
+            </button>
+            <button data-tool="keyframes" aria-pressed="true">
+              <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="m3 16 5-5 5 4 4-2 4 3"/><circle cx="16.5" cy="9" r="1"/></svg><span data-en="Frames">画面</span>
+            </button>
+            <button data-tool="audio" aria-pressed="false">
+              <svg viewBox="0 0 24 24"><path d="M3 10v4m4.5-9v14M12 2v20m4.5-15v10m4.5-7v4"/></svg><span data-en="Audio">音频</span>
+            </button>
+            <button data-tool="search" aria-pressed="false">
+              <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg><span data-en="Search">搜索</span>
+            </button>
+          </div>
+          <div class="example">
+            <p id="explain" aria-live="polite">下载上面的短片，在同一目录运行命令。FFmpeg 会把六帧拼成一张 JPEG。</p>
+            <div class="codebox">
+              <div class="toolbar">
+                <div id="format" role="group" aria-label="示例格式" data-label="Example format">
+                  <button aria-pressed="true">CLI</button><button aria-pressed="false">MCP</button>
+                </div>
+                <button class="copy" data-for="snippet" data-en="Copy">复制</button>
+              </div>
+              <pre><code id="snippet">social-reader keyframes dawn.mp4 --count 6 --contact-sheet</code></pre>
+            </div>
+            <p class="note" data-en="These are local examples. Online results depend on public access, captions and platform limits.">示例需在本地运行。在线内容的可用性取决于公开权限、字幕和平台访问限制。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="setup" class="chapter">
+      <div class="wrap setup">
+        <p class="label" data-en="Setup">安装与接入</p>
+        <h2 data-en="Start where you work.">接入你常用的工具。</h2>
+        <p class="lead"><span data-en="You'll need Python 3.11+ and ">准备好 Python 3.11+ 和 </span><a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a><span data-en=". Install FFmpeg for video frames and audio.">。处理音视频时，还需安装 FFmpeg。</span></p>
+        <div class="seg" id="clients" role="group" aria-label="选择客户端" data-label="Choose a client">
+          <button aria-pressed="true">CLI</button><button aria-pressed="false">Codex</button><button aria-pressed="false">Claude Code</button><button aria-pressed="false">Antigravity</button>
+        </div>
+        <div class="codebox">
+          <div class="toolbar"><span id="filename">Terminal</span><button class="copy" data-for="install" data-en="Copy">复制</button></div>
+          <pre><code id="install">uv tool install "git+https://github.com/2123345397-star/social-reader@v0.3.5"
+social-reader doctor</code></pre>
+        </div>
+        <p class="note" id="hint" aria-live="polite">doctor 会在本地检查工具是否可用，不会向平台发送请求。</p>
+        <div class="links">
+          <a href="https://github.com/2123345397-star/social-reader/blob/main/README.zh-CN.md" id="manual" data-en="Read the guide ↗">阅读指南 ↗</a>
+          <a href="https://github.com/2123345397-star/social-reader/blob/main/SKILL.md" data-en="Agent skill ↗">智能体技能 ↗</a>
+        </div>
+      </div>
+    </section>
+    <noscript><p class="wrap"><a href="https://github.com/2123345397-star/social-reader#readme">文档与安装 · Documentation and installation</a></p></noscript>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="site/mark.svg" width="23" height="23" alt="">Social Reader</a>
+    <a href="https://github.com/2123345397-star/social-reader">GitHub</a>
+    <a href="https://github.com/2123345397-star/social-reader/releases" data-en="Releases">版本</a>
+    <a href="https://github.com/2123345397-star/social-reader/blob/main/SECURITY.md" data-en="Security">安全</a>
+    <a href="https://github.com/2123345397-star/social-reader/blob/main/LICENSE">MIT</a>
+  </footer>
+</body>
+</html>
