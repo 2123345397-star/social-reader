@@ -1,7 +1,7 @@
 [project]
 name = "social-reader"
 version = "0.3.5"
-description = "Read public social media posts, transcripts, keyframes, and audio A/V sync via MCP and CLI"
+description = "Read public posts, transcripts and video frames from X, YouTube, Bilibili and Douyin via CLI or MCP."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -51,4 +51,4 @@ build-backend = "hatchling.build"
 packages = ["src/social_reader"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["assets/demo.gif", "promo_videos", "pytest-of-*", ".pytest_cache"]
+exclude = ["assets", "docs/site", "docs/index.html", "docs/.nojekyll", "promo_videos", "pytest-of-*", ".pytest_cache"]
