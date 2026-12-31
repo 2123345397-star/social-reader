@@ -132,7 +132,7 @@ def test_audio_selector_and_proxy(monkeypatch, tmp_path, mb, height):
             pass
 
     def download(url, directory, opts, result, factory):
-        assert opts["format"] == f"bestaudio[filesize<={mb}M]/bestaudio/best[height<={height}]/best"
+        assert opts["format"] == f"bestaudio[filesize<={mb}M]/bestaudio/best[height<={height}]"
         assert opts["max_filesize"] == mb * 1024**2
         with factory({"quiet": True}) as ydl:
             assert callable(ydl.build_format_selector(opts["format"]))

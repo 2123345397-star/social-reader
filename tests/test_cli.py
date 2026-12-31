@@ -99,3 +99,24 @@ def test_cli_transcript_segments_omitted_by_default(monkeypatch, capsys):
     assert cli.main(["transcript", "yt:jNQXAC9IVRw", "--segments"]) == 0
     full = json.loads(capsys.readouterr().out)
     assert len(full["segments"]) == 1
+
+
+def test_lightweight_startup():
+    import subprocess
+    import sys
+
+    # Check import boundaries in clean interpreters, independent of CI speed.
+    script = """
+import sys
+from social_reader import cli
+try:
+    cli.main(sys.argv[1:])
+except SystemExit as exc:
+    assert exc.code == 0
+assert not {"yt_dlp", "youtube_transcript_api", "social_reader.audio", "social_reader.ocr",
+            "social_reader.transcript", "social_reader.keyframes", "mcp"} & sys.modules.keys()
+if sys.argv[1] == "--version":
+    assert "pydantic" not in sys.modules and "httpx" not in sys.modules
+"""
+    for args in (["--version"], ["read", "--help"], ["resolve", "https://example.com/unsupported"]):
+        subprocess.run([sys.executable, "-c", script, *args], check=True, timeout=20)

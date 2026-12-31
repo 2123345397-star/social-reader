@@ -68,6 +68,9 @@ def _record_provider_status(provider: str, attempt: ProviderAttempt) -> None:
             "ok": attempt.ok,
             "error_code": attempt.error_code,
             "duration_ms": attempt.duration_ms,
+            "normalized_hits": attempt.normalized_hits,
+            "queries_succeeded": attempt.queries_succeeded,
+            "verified_hits": attempt.verified_hits,
             "accepted_hits": attempt.accepted_hits,
             "filtered_irrelevant": attempt.filtered_irrelevant,
             "filtered_invalid_url": attempt.filtered_invalid_url,
@@ -697,6 +700,8 @@ def search_social(
                     attempt.filtered_unsupported_path += 1
                 continue
             attempt.normalized_hits += 1
+            if len(target_list) >= cap:
+                continue
             norm.applied_query = applied_q
             rel, reason = _assess_relevance(norm, result.query, applied_q)
             if prov_name == "sidecar" and rel == "low":
@@ -724,8 +729,6 @@ def search_social(
             added += 1
             if discovery_provider is None:
                 discovery_provider = prov_name
-            if len(target_list) >= cap:
-                break
         return added
 
     def resolve_and_backfill(batch_pool: list[SearchHit], prov_name: str) -> None:
@@ -748,7 +751,7 @@ def search_social(
                     unverified_fallback_hits.append(leftover)
                 break
             needed = limit - len(verified_hits)
-            step = max(1, min(3, needed + (1 if media_type != "any" else 0)))
+            step = max(1, min(3, needed))
             chunk = batch_pool[idx : idx + step]
             idx += step
             t0 = perf_counter()
@@ -762,6 +765,11 @@ def search_social(
             for k in agg_summary:
                 agg_summary[k] += summary[k]
             for h in chunk:
+                if h.resolve_status == "ok":
+                    attempt.resolved_hits += 1
+                else:
+                    code = h.resolve_error_code or h.resolve_status or "unknown"
+                    attempt.resolve_errors[code] = attempt.resolve_errors.get(code, 0) + 1
                 if prov_name in _WEB_PROVIDERS and h.resolve_status == "ok" and h.relevance == "low":
                     dropped_post_resolve_irrelevant += 1
                     continue
@@ -793,7 +801,8 @@ def search_social(
             result.error = ErrorInfo(code="timeout", stage="search", message="Search stage exceeded its time budget.")
             return result
 
-        prov_started = perf_counter()
+        before_search = pure_search_ms
+        before_verified = len(verified_hits)
         attempt = ProviderAttempt(provider=prov)
         prov_queries = [result.query] if prov == "sidecar" else queries
         prov_failed = False
@@ -802,9 +811,16 @@ def search_social(
         target_buf = prov_candidates if resolve else hits
         target_cap = candidate_cap if resolve else limit
 
-        for idx, q_str in enumerate(prov_queries):
-            if len(target_buf) >= target_cap:
+        plan = [(q, result.query) for q in prov_queries]
+        if expand_sug and result.expanded_queries and prov != "sidecar":
+            for sq in _select_expansions(result.query, result.expanded_queries, max_count=2):
+                plan.append((_build_queries(platform, sq, media_type=media_type)[0], sq))
+
+        for idx, (q_str, applied_q) in enumerate(plan):
+            if budget_exhausted or len(verified_hits) >= limit or len(target_buf) >= target_cap:
                 break
+            if applied_q not in result.applied_queries:
+                result.applied_queries.append(applied_q)
             try:
                 remaining()
             except (TimeoutError, UrlGuardError):
@@ -833,36 +849,20 @@ def search_social(
                     result.warnings.append(f"Provider '{prov}' failed ({exc.code}): {exc.message}")
                 prov_failed = True
                 break
-            if raw_hits:
-                added = collect(raw_hits, prov, attempt, applied_q=result.query, target_list=target_buf, cap=target_cap)
-                prov_added += added
-            if len(target_buf) >= target_cap or (not resolve and idx == 0 and len(target_buf) >= max(3, limit // 2)):
+            attempt.queries_succeeded += 1
+            prov_added += collect(raw_hits, prov, attempt, applied_q=applied_q, target_list=target_buf, cap=target_cap)
+            # Verify before issuing another query. Keep the original per-provider cap.
+            if resolve and len(prov_candidates) >= limit - len(verified_hits):
+                resolve_and_backfill(prov_candidates, prov)
+                target_cap -= len(prov_candidates)
+                prov_candidates.clear()
+            if not resolve and idx == 0 and len(target_buf) >= max(3, limit // 2):
                 break
 
-        # Query expansion runs even when the original query yielded 0 hits on a working provider.
-        if not prov_failed and not budget_exhausted and expand_sug and result.expanded_queries and len(target_buf) < target_cap and prov != "sidecar":
-            extras = _select_expansions(result.query, result.expanded_queries, max_count=2)
-            for sq in extras:
-                if len(target_buf) >= target_cap:
-                    break
-                try:
-                    remaining()
-                except (TimeoutError, UrlGuardError):
-                    budget_exhausted = True
-                    break
-                if sq not in result.applied_queries:
-                    result.applied_queries.append(sq)
-                extra_q = _build_queries(platform, sq, media_type=media_type)[0]
-                attempt.queries_run += 1
-                try:
-                    extra_raw = call_provider(prov, extra_q)
-                except (UrlGuardError, TimeoutError):
-                    break
-                if extra_raw:
-                    added = collect(extra_raw, prov, attempt, applied_q=sq, target_list=target_buf, cap=target_cap)
-                    prov_added += added
-
-        attempt.duration_ms = round((perf_counter() - prov_started) * 1000)
+        if resolve and prov_candidates:
+            resolve_and_backfill(prov_candidates, prov)
+        attempt.duration_ms = pure_search_ms - before_search
+        attempt.verified_hits = len(verified_hits) - before_verified
         attempts.append(attempt)
         _record_provider_status(prov, attempt)
 
@@ -873,8 +873,7 @@ def search_social(
                 f"invalid_url={attempt.filtered_invalid_url})."
             )
 
-        if resolve and prov_candidates:
-            resolve_and_backfill(prov_candidates, prov)
+        if resolve:
             if len(verified_hits) >= limit:
                 break
         elif not resolve and not prov_failed and prov_added > 0:

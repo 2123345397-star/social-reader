@@ -68,7 +68,7 @@ def _media_url(value) -> str | None:
     return None
 
 
-def _normalize(post: dict, kind: str, post_id: str) -> ResolveResult:
+def _normalize(post: dict, kind: str, post_id: str, *, settings: Settings | None = None) -> ResolveResult:
     caption = text(post.get("desc")) or ""
     author_data = record(post.get("author"))
     author_handle = identifier(author_data.get("unique_id")) or identifier(author_data.get("short_id"))
@@ -104,6 +104,19 @@ def _normalize(post: dict, kind: str, post_id: str) -> ResolveResult:
     elif kind == "video":
         video = record(post.get("video"))
         url = _media_url(video.get("play_addr")) or _media_url(video.get("play_addr_h264"))
+        width, height = integer(video.get("width")), integer(video.get("height"))
+        if settings and (not url or (height and height > settings.preview_max_height)):
+            # Prefer the largest fitting rendition. Keep the public source if no variant is known.
+            choices = []
+            for variant in items(video.get("bit_rate")):
+                addr = record(record(variant).get("play_addr"))
+                h = integer(addr.get("height"))
+                size = integer(addr.get("data_size"))
+                if h and h <= settings.preview_max_height and (size or 0) <= settings.max_download_bytes:
+                    if candidate := _media_url(addr):
+                        choices.append((h, integer(addr.get("width")), candidate))
+            if choices:
+                height, width, url = max(choices, key=lambda item: item[0])
         if url:
             duration = number(video.get("duration"))
             if duration is None:
@@ -112,8 +125,7 @@ def _normalize(post: dict, kind: str, post_id: str) -> ResolveResult:
                 type="video",
                 url=url,
                 cover_url=_media_url(video.get("cover") or video.get("origin_cover")),
-                width=integer(video.get("width")),
-                height=integer(video.get("height")),
+                width=width, height=height,
                 duration_sec=duration / 1000 if duration is not None else None,
                 duration_source="metadata" if duration is not None else None,
             ))
@@ -316,7 +328,7 @@ def resolve_douyin(
 
         if (returned_id := identifier(post.get("aweme_id"))) and returned_id != post_id:
             return error("upstream_error", "Douyin returned data for a different post.")
-        result = _normalize(post, kind, post_id)
+        result = _normalize(post, kind, post_id, settings=settings)
         if cookie or not settings.douyin_api_base_url:
             result.warnings.append(MOBILE_WARNING)
         return result

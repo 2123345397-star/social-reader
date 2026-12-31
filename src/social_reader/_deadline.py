@@ -6,8 +6,6 @@ from contextvars import ContextVar, copy_context
 from threading import BoundedSemaphore, Event, Thread
 from time import perf_counter
 
-from .schemas import ErrorInfo
-
 HINT = "Increase --timeout for slow requests or --total-timeout for the entire command."
 current = ContextVar("deadline", default=None)
 stage_name = ContextVar("stage", default=None)
@@ -152,6 +150,8 @@ def run_with_timeout(func, seconds: float, stage: str, *, timings: dict[str, int
 
 
 def timeout_error(stage, *, has_remaining_budget: bool | None = None):
+    from .schemas import ErrorInfo
+
     if has_remaining_budget is None:
         parent = current.get()
         has_remaining_budget = bool(parent and (parent.expires_at - perf_counter()) > 1.0)

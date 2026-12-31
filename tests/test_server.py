@@ -244,7 +244,7 @@ def test_resolve_link_embeds_post_images_when_requested(monkeypatch):
 
     jpeg = b"\xff\xd8\xff\xe0test-jpeg"
     result = ResolveResult(
-        platform="x", id="123", canonical_url="https://x.com/a/status/123", text_content="Chart post",
+        platform="x", id="123", canonical_url="https://x.com/a/status/123", text_content="Chart post", media_status="confirmed_non_av",
         media_urls=[MediaItem(type="image", url="https://pbs.twimg.com/media/1.jpg", alt_text="Chart")],
     )
     monkeypatch.setattr(server, "read_link", lambda *args, **kwargs: result)
@@ -255,6 +255,7 @@ def test_resolve_link_embeds_post_images_when_requested(monkeypatch):
     assert len(reply.content) == 2
     assert isinstance(reply.content[1], ImageContent) and _mime(reply.content[1]) == "image/jpeg"
     encoded = base64.b64encode(jpeg).decode("ascii")
+    assert _structured(reply)["visual_content_available"] and _structured(reply)["embedded_image_count"] == 1
     assert reply.content[1].data == encoded and encoded not in json.dumps(_structured(reply))
 
 

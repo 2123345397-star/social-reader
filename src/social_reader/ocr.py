@@ -398,6 +398,7 @@ def read_frames(frames, result, executable, languages, timeout, ffmpeg, region, 
             "mixed"
         )
         result.ocr_metrics = {
+            "processed_frames": n_frames,
             "readable_frame_ratio": readable_ratio,
             "high_quality_frame_ratio": high_ratio,
             "confidence_pass_word_ratio": conf_pass_ratio,

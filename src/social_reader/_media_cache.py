@@ -18,7 +18,7 @@ from .url_guard import MEDIA_LIMIT, UrlGuardError
 
 _lock = Lock()
 _root: TemporaryDirectory | None = None
-_entries: dict[str, tuple[Path, float, float, float | None]] = {}
+_entries: dict[str, tuple[Path, float, float, float | None, int | None, int | None]] = {}
 _lookups = {}
 
 
@@ -32,7 +32,8 @@ def _scope(settings, platform):
 
 
 def _lookup_key(kind, url, settings, platform):
-    return hashlib.sha256(repr((kind, url, _scope(settings, platform))).encode()).digest()
+    preview = (settings.preview_max_height, settings.max_download_mb) if kind == "post" and platform == "douyin" else None
+    return hashlib.sha256(repr((kind, url, _scope(settings, platform), preview)).encode()).digest()
 
 
 def peek_lookup(kind, url, settings, platform):
@@ -163,7 +164,7 @@ def _key(result, kind, scope):
 
 def _sweep(ttl):
     now = time.monotonic()
-    for key, (path, created, lifetime, _) in list(_entries.items()):
+    for key, (path, created, lifetime, *_) in list(_entries.items()):
         if now - created >= min(ttl, lifetime) or not path.is_file():
             path.unlink(missing_ok=True)
             del _entries[key]
@@ -214,7 +215,7 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
             for candidate in (kind, "video") if kind != "video" else ("video",):
                 key = _key(result, candidate, scope)
                 if key in _entries:
-                    path, _, _, result.metadata_duration_sec = _entries[key]
+                    path, _, _, result.metadata_duration_sec, result.media_width, result.media_height = _entries[key]
                     local = directory / key
                     _link(path, local)
                     result.media_cache_hit = True
@@ -263,5 +264,5 @@ def cached_media(result, settings, directory, kind, download, *, enabled=True):
             _root = TemporaryDirectory(prefix="social-reader-media-cache-")
         target = Path(_root.name) / key
         _link(path, target)
-        _entries[key] = target, time.monotonic(), ttl, result.metadata_duration_sec
+        _entries[key] = target, time.monotonic(), ttl, result.metadata_duration_sec, result.media_width, result.media_height
     return path

@@ -109,7 +109,8 @@ def test_console_stuck_transcript_keeps_resolve():
     script = """
 import sys, time
 from social_reader import cli
-cli.resolve_link = lambda *a, **kw: cli.ResolveResult(platform='youtube', title='kept')
+from social_reader.schemas import ResolveResult
+cli.resolve_link = lambda *a, **kw: ResolveResult(platform='youtube', title='kept')
 cli.get_transcript = lambda *a, **kw: time.sleep(60)
 sys.argv = ['social-reader', 'read', 'example', '--keyframes', '--total-timeout', '.3', '--progress']
 sys.exit(cli.main())
@@ -304,17 +305,20 @@ def test_probe_timeout(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["text", "image", "transcript", "mixed"])
 def test_content_modes(monkeypatch, capsys, mode):
-    post = ResolveResult(platform="x", text_content="real post", media_urls=[
+    post = ResolveResult(platform="x", text_content="real post",
+                         media_status="confirmed_non_av" if mode in ("text", "image") else "confirmed_av", media_urls=[
         {"type": "image" if mode == "image" else "video", "url": URL}] if mode != "text" else [])
     monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: post)
-    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(platform="x", source="subtitles"))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(platform="x", source="subtitles", full_text="speech"))
     monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: KeyframeResult(
         frames=[KeyframeItem(index=1, path="sheet", size_bytes=300)]))
     flags = ["--no-transcript"] if mode in ("text", "image") else ["--keyframes"] if mode == "mixed" else []
     assert cli.main(["read", URL, *flags]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["content_read"] and not data["partial_success"]
-    assert data["content_status"] == {"image": "visual", "text": "metadata_only"}.get(mode, mode)
+    assert data["content_status"] == {"image": "text"}.get(mode, mode)
+    assert data["visual_content_available"] == (mode == "mixed")
+    assert data["image_links_available"] == (mode == "image")
 
 
 def test_unavailable_ocr_and_noise():
@@ -463,6 +467,7 @@ def test_youtube_keyframe_failure_preserves_http_status_and_cover_hint(monkeypat
     kf = data["keyframes"]
     assert not kf["ok"] and kf["error"]["code"] == "auth_required"
     assert "HTTP 403" in kf["error"]["message"] and "signature/token" in kf["error"]["message"]
+    assert data["content_status"] == "metadata_only" and not data["visual_content_available"]
     assert cover_url in kf["error"]["hint"]
     assert any(cover_url in w for w in kf["warnings"])
 
@@ -571,7 +576,7 @@ def test_x_muxed_mp4_reused_when_vcodec_missing(monkeypatch, tmp_path, capsys):
             dl_count[0] += 1
             self.path.write_bytes(b"mp4data")
             # Intentionally omit vcodec/acodec like yt-dlp on X direct MP4s.
-            return {"id": "20", "duration": 5.0}
+            return {"id": "20", "duration": 5.0, "height": 360, "width": 640}
 
         def prepare_filename(self, info):
             return str(self.path)
@@ -581,6 +586,7 @@ def test_x_muxed_mp4_reused_when_vcodec_missing(monkeypatch, tmp_path, capsys):
                      "--no-contact-sheet", "--count", "1", "--out", str(tmp_path)]) == 0
     data = json.loads(capsys.readouterr().out)
     assert dl_count[0] == 1
+    assert data["transcript"]["media_height"] == data["keyframes"]["media_height"] == 360
     assert data["transcript"]["media_cache_hit"] is False and data["transcript"]["media_stream_kind"] == "muxed"
     assert data["keyframes"]["ok"] and data["keyframes"]["media_cache_hit"] is True and data["keyframes"]["download_count"] == 0
 
@@ -946,6 +952,7 @@ def test_ocr_mixed_scan_coverage_and_spatial_watermark_filtering(tmp_path, monke
     monkeypatch.setattr("social_reader.keyframes._jpeg_size", lambda *_: (1000, 1000))
     res = KeyframeResult()
     ocr.read_frames(frames, res, "test-ocr-zh-mixed", ["zh"], 5, "ffmpeg", "auto", max_workers=1, debug=True)
+    assert res.ocr_metrics["processed_frames"] == 6
     assert res.ocr_metrics["scan_coverage"] == "mixed"
     assert res.ocr_metrics["attempted_full_frame_ratio"] == 1.0
     assert res.ocr_metrics["final_full_frame_ratio"] == round(5 / 6, 3)
@@ -1104,3 +1111,102 @@ def test_default_visual_reserve(monkeypatch, remaining_sec, expected):
         with cli._speech_budget(args):
             assert _deadline.remaining() == pytest.approx(expected)
         assert _deadline.remaining() == pytest.approx(remaining_sec)
+
+
+@pytest.mark.parametrize("status,text", [("unknown", "caption"), ("confirmed_non_av", ""), ("confirmed_av", "description")])
+def test_link_or_caption_is_not_av_evidence(monkeypatch, capsys, status, text):
+    post = ResolveResult(platform="x", media_status=status, text_content=text,
+                         media_urls=[{"type": "image", "url": URL}])
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: post)
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(platform="x", ok=False))
+    monkeypatch.setattr(cli, "extract_keyframes", lambda *a, **kw: KeyframeResult(ok=False))
+    assert cli.main(["read", URL, "--keyframes"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["content_status"] == "metadata_only" and not data["content_read"]
+    assert data["quality_summary"]["overall_quality"] == "metadata_only"
+    assert not data["visual_content_available"] and data["image_links_available"]
+    assert data["post_text_available"] == bool(text)
+
+
+def test_youtube_denial_only_reused_for_identical_selected_resource(monkeypatch):
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    transfers = []
+    streams = iter(["one", "one", "new"])
+
+    def download(url, directory, opts, result):
+        check = opts["match_filter"]
+        check({"url": url}, incomplete=True)
+        stream = next(streams)
+        check({"url": f"https://example.org/video?sig={stream}", "format_id": "18"})
+        transfers.append(stream)
+        raise DownloadError("HTTP Error 403: Forbidden")
+
+    monkeypatch.setattr(keyframes, "_download_video", download)
+    for kind, cached in [("video", False), ("frames", True), ("frames", False)]:
+        result = KeyframeResult(ok=False, platform="youtube", canonical_url=URL)
+        keyframes._remote_media(result, Settings(), False, None, None, None, kind, lambda path: result)
+        assert result.error.code == "auth_required" and bool(result.negative_cache_hit) == cached
+        assert "sig=" not in result.model_dump_json()
+    assert transfers == ["one", "new"]
+
+
+@pytest.mark.parametrize("video_size,height,split", [(30, 720, True), (95, 720, False), (30, 360, False), (None, 720, False)])
+def test_compare_stream_cost_without_lowering_resolution(video_size, height, split):
+    formats = [
+        dict(format_id="a", acodec="aac", vcodec="none", filesize=10),
+        dict(format_id="v", acodec="none", vcodec="h264", filesize=video_size, height=height),
+        dict(format_id="av", acodec="aac", vcodec="h264", filesize=100, height=720),
+    ]
+    with keyframes.YoutubeDL({"quiet": True, "format": keyframes.MUXED_FORMAT}) as ydl:
+        select = keyframes._cost_selector(ydl, 720, 200, audio_cached=False)
+        assert select({"formats": formats, "incomplete_formats": False})[0]["format_id"] == ("a" if split else "av")
+        frames = keyframes._cost_selector(ydl, 720, 200, audio_cached=True)
+        expected = "v" if video_size and height == 720 else "av"
+        assert frames({"formats": formats, "incomplete_formats": False})[0]["format_id"] == expected
+
+
+def test_empty_transcript_triggers_fallback_without_claiming_speech(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: ResolveResult(platform="x", text_content="caption"))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(platform="x", full_text=" "))
+    frames = Mock(return_value=KeyframeResult(frames=[KeyframeItem(index=1, path="sheet", size_bytes=123)]))
+    monkeypatch.setattr(cli, "extract_keyframes", frames)
+    assert cli.main(["read", URL, "--keyframes-on-no-speech"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert frames.called and data["content_status"] == "visual"
+    assert data["transcript_quality"] == "none" and not data["reliable_transcript_available"]
+
+
+def test_asr_defaults_and_explicit_override(monkeypatch):
+    monkeypatch.delenv("SOCIAL_READER_ASR_MODEL", raising=False)
+    assert Settings().asr_model == Settings.from_env().asr_model == "tiny"
+    monkeypatch.setenv("SOCIAL_READER_ASR_MODEL", "base")
+    assert Settings.from_env().asr_model == "base"
+
+
+def test_douyin_rendition_respects_height_bytes_and_cache(monkeypatch):
+    from social_reader.adapters import douyin
+
+    settings = Settings(preview_max_height=480, max_download_mb=8)
+    post = {"video": {"height": 1080, "play_addr": "https://example.org/source", "bit_rate": [
+        {"play_addr": {"height": h, "data_size": mb * 1024**2, "url_list": [f"https://example.org/{h}"]}}
+        for h, mb in [(720, 7), (480, 12), (360, 6), (240, 4)]
+    ]}}
+    result = douyin._normalize(post, "video", "1234", settings=settings)
+    assert result.media_urls[0].height == 360 and result.media_urls[0].url.endswith("/360")
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    _media_cache.remember_lookup("post", URL, settings, "douyin", result)
+    assert not _media_cache.has_cached_lookup("post", URL, Settings(), "douyin")
+
+
+def test_sync_analysis_keeps_muxed_selection(monkeypatch):
+    from social_reader.schemas import AudioResult
+
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    download = Mock(side_effect=DownloadError("unavailable"))
+    monkeypatch.setattr(keyframes, "_download_video", download)
+    result = AudioResult(platform="youtube", canonical_url=URL, ok=False)
+    keyframes._remote_media(result, Settings(), False, None, None, None, "video", lambda p: result)
+    options = download.call_args.args[2]
+    assert options["format"] == keyframes.MUXED_FORMAT and "_compare_height" not in options

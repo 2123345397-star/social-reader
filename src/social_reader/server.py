@@ -11,14 +11,15 @@ except ImportError:
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from pydantic import SkipValidation
 
-from .adapters import resolve_link as read_link
-from .audio import MAX_AUDIO_EMBED_BYTES
-from .audio import extract_audio as read_audio
+from ._commands import (
+    extract_audio as read_audio,
+    extract_keyframes as read_keyframes,
+    get_transcript as read_transcript,
+    resolve_link as read_link,
+    search_social as run_search,
+)
 from .config import Settings
-from .keyframes import extract_keyframes as read_keyframes
 from .schemas import output_payload
-from .search import search_social as run_search
-from .transcript import get_transcript as read_transcript
 from .url_guard import UrlGuardError, guarded_public_image_bytes
 
 mcp = FastMCP("social-reader")
@@ -80,7 +81,11 @@ def resolve_link(
         if image_urls:
             images, extra_warnings = _load_post_images(image_urls, Settings.from_env(), result.platform)
             result.warnings.extend(extra_warnings)
-    return _tool_result(output_payload(result, lean), images)
+    payload = output_payload(result, lean)
+    if include_images:
+        payload["embedded_image_count"] = len(images)
+        payload["visual_content_available"] = bool(images) and result.media_status == "confirmed_non_av"
+    return _tool_result(payload, images)
 
 
 @mcp.tool()
@@ -184,6 +189,8 @@ def extract_audio(
     beat/scene-cut timestamp arrays, or include_audio=True to embed the MP3 (up to 5 MB)
     as MCP AudioContent for native audio models.
     """
+    from .audio import MAX_AUDIO_EMBED_BYTES
+
     result = read_audio(
         url_or_local_path,
         start_sec=start_sec,

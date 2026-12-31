@@ -5,9 +5,6 @@ from logging import CRITICAL, Logger
 from pathlib import Path
 from typing import Any
 
-from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError, ExtractorError
-
 from .._deadline import remaining
 from ..config import Settings
 from ..cookies import with_cookie_access
@@ -53,6 +50,8 @@ def options(settings: Settings, platform: Platform, cookie: Path | None = None) 
 
 
 def extract_info(url: str, options: dict[str, Any]) -> dict[str, Any]:
+    from yt_dlp import YoutubeDL
+
     with YoutubeDL(options) as ydl:
         return record(ydl.extract_info(url, download=False))
 
@@ -248,6 +247,8 @@ def normalize(info: dict, platform: Platform, video_id: str, canonical_url: str)
 
 def resolve_metadata(result: ResolveResult, settings: Settings, extractor: Extract | None,
                      use_byo_cookie: bool) -> ResolveResult:
+    from yt_dlp.utils import DownloadError, ExtractorError
+
     def attempt(cookie: Path | None) -> ResolveResult:
         try:
             info = (extractor or extract_info)(result.canonical_url, options(settings, result.platform, cookie))

@@ -1,7 +1,7 @@
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _URL_RE = re.compile(r"https?://\S+", re.I)
 _TAG_OR_MENTION_RE = re.compile(r"^(?:[@#][\w.-]+|\s)+$")
@@ -33,14 +33,19 @@ ErrorCode = Literal[
 ]
 
 
-class Author(BaseModel):
+class _Model(BaseModel):
+    # Most CLI calls instantiate only one family of results.
+    model_config = ConfigDict(defer_build=True)
+
+
+class Author(_Model):
     name: str | None = None
     handle: str | None = None
     id: str | None = None
     url: str | None = None
 
 
-class MediaItem(BaseModel):
+class MediaItem(_Model):
     type: Literal["video", "image", "audio", "unknown"]
     url: str
     cover_url: str | None = None
@@ -58,14 +63,14 @@ class MediaItem(BaseModel):
         return super().model_dump(**kwargs)
 
 
-class ErrorInfo(BaseModel):
+class ErrorInfo(_Model):
     stage: str | None = None
     code: ErrorCode
     message: str
     hint: str | None = None
 
 
-class ResolveResult(BaseModel):
+class ResolveResult(_Model):
     timings_ms: dict[str, int] = Field(default_factory=dict)
     ok: bool = True
     platform: Platform
@@ -121,13 +126,13 @@ class ResolveResult(BaseModel):
         return None
 
 
-class TranscriptSegment(BaseModel):
+class TranscriptSegment(_Model):
     start_sec: float
     end_sec: float | None = None
     text: str
 
 
-class MediaResult(BaseModel):
+class MediaResult(_Model):
     duration_sec: float | None = None
     metadata_duration_sec: float | None = None
     media_duration_sec: float | None = None
@@ -136,6 +141,8 @@ class MediaResult(BaseModel):
     cache_kind: str | None = None
     download_count: int | None = None
     downloaded_bytes: int | None = None
+    media_width: int | None = None
+    media_height: int | None = None
     media_stream_kind: Literal["muxed", "audio_only", "video_only", "unknown"] | None = None
     timeout_stage: str | None = None
     timings_ms: dict[str, int] = Field(default_factory=dict)
@@ -158,7 +165,7 @@ class TranscriptResult(MediaResult):
     error: ErrorInfo | None = None
 
 
-class KeyframeItem(BaseModel):
+class KeyframeItem(_Model):
     ocr_text: str | None = None
     ocr_confidence: float | None = None
     ocr_quality: Literal["high", "medium", "low", "noisy", "none"] | None = None
@@ -190,14 +197,14 @@ class KeyframeResult(MediaResult):
     error: ErrorInfo | None = None
 
 
-class SyncEvent(BaseModel):
+class SyncEvent(_Model):
     cut_sec: float
     nearest_beat_sec: float | None = None
     offset_sec: float | None = None
     on_beat: bool = False
 
 
-class AudioAnalysis(BaseModel):
+class AudioAnalysis(_Model):
     estimated_bpm: float | None = None
     rms_db: float | None = None
     peak_db: float | None = None
@@ -226,10 +233,12 @@ class AudioResult(MediaResult):
     error: ErrorInfo | None = None
 
 
-class ReadResult(BaseModel):
+class ReadResult(_Model):
     content_read: bool = False
     partial_success: bool = False
-    content_status: Literal["transcript", "visual", "mixed", "metadata_only", "unavailable"] = "unavailable"
+    post_text_available: bool = False
+    image_links_available: bool = False
+    content_status: Literal["text", "transcript", "visual", "mixed", "metadata_only", "unavailable"] = "unavailable"
     transcript_quality: Literal["high", "medium", "low", "none", "unavailable"] | None = None
     transcript_confidence: Literal["high", "medium", "low", "none", "unavailable"] | None = None
     reliable_transcript_available: bool = False
@@ -243,9 +252,13 @@ class ReadResult(BaseModel):
     timings_ms: dict[str, int]
 
 
-class ProviderAttempt(BaseModel):
+class ProviderAttempt(_Model):
     provider: str
     queries_run: int = 0
+    queries_succeeded: int = 0
+    resolved_hits: int = 0
+    verified_hits: int = 0
+    resolve_errors: dict[str, int] = Field(default_factory=dict)
     duration_ms: int = 0
     ok: bool = True
     error_code: ErrorCode | None = None
@@ -261,7 +274,7 @@ class ProviderAttempt(BaseModel):
     accepted_hits: int = 0
 
 
-class SearchHit(BaseModel):
+class SearchHit(_Model):
     url: str
     canonical_url: str
     video_id: str | None = None
@@ -281,7 +294,7 @@ class SearchHit(BaseModel):
     resolved: ResolveResult | None = None
 
 
-class SearchResult(BaseModel):
+class SearchResult(_Model):
     ok: bool = True
     status: SearchStatus = "ok"
     partial_success: bool = False

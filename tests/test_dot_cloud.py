@@ -139,6 +139,7 @@ def test_missing_track(tmp_path, monkeypatch, detail):
     path = tmp_path / "clip.mp4"
     path.touch()
     result = transcript.get_transcript(str(path), allow_local_asr=True)
+    assert result.asr_status == "no_audio_track"
     assert not result.ok and result.error.code == "no_transcript" and "no audio track" in result.error.message
 
 
@@ -314,7 +315,7 @@ def test_read_skip_and_failure(monkeypatch, capsys):
     assert cli.main(["read", "invalid", "--no-transcript", "--keyframes-on-no-speech"]) == 1
     data = json.loads(capsys.readouterr().out)
     assert data["transcript"] is data["keyframes"] is None
-    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(platform="x"))
+    monkeypatch.setattr(cli, "get_transcript", lambda *a, **kw: TranscriptResult(platform="x", full_text="speech", source="subtitles"))
     assert cli.main(["read", "invalid", "--keyframes-on-no-speech"]) == 0
     assert json.loads(capsys.readouterr().out)["keyframes"] is None
 

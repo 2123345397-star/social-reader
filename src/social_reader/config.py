@@ -43,7 +43,7 @@ class Settings:
     cloud_mode: bool = False
     max_redirects: int = 5
     user_agent: str = f"social-reader/{__version__}"
-    asr_model: str = "small"
+    asr_model: str = "tiny"
     asr_device: str = "auto"
     asr_compute_type: str = "int8"
     asr_cpu_threads: int = 0
@@ -220,7 +220,7 @@ class Settings:
             subtitles_timeout_sec=subtitles_timeout,
             cloud_mode=env.get("SOCIAL_READER_CLOUD", "").strip().lower() in TRUTHY,
             max_redirects=max_redirects,
-            asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "small",
+            asr_model=env.get("SOCIAL_READER_ASR_MODEL") or "tiny",
             asr_device=env.get("SOCIAL_READER_ASR_DEVICE") or "auto",
             asr_compute_type=env.get("SOCIAL_READER_ASR_COMPUTE_TYPE") or "int8",
             asr_cpu_threads=asr_cpu_threads,

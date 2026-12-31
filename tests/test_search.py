@@ -873,6 +873,9 @@ def test_v034_p0_unverified_fallback_does_not_block_verified_video_from_next_pro
     assert res.hits[0].media_verified is True and res.hits[0].media_type == "video"
     assert res.provider_used == "bing" and res.providers_used == ["bing"]
     assert res.discovery_provider == "ddg"
+    first, second = res.provider_attempts
+    assert first.resolve_errors == {"auth_required": 1} and not first.verified_hits
+    assert second.queries_run == second.queries_succeeded == second.resolved_hits == second.verified_hits == 1
     assert res.resolve_summary is not None and res.resolve_summary["limit_returned"] == 1
 
 
@@ -1014,7 +1017,7 @@ def test_zero_index_coverage(platform, resolve):
     assert f"site:{platform}.com frogs" in queries and len(queries) <= 4
 
 
-def test_doctor_probes_only_configured_search_and_hides_credentials(monkeypatch, capsys):
+def test_doctor_probes_public_and_configured_search_and_hides_credentials(monkeypatch, capsys):
     from social_reader.search import providers
     from social_reader.url_guard import UrlGuardError
 
@@ -1033,11 +1036,12 @@ def test_doctor_probes_only_configured_search_and_hides_credentials(monkeypatch,
     monkeypatch.setattr(cli, "_binary", lambda *a: None)
     assert cli.main(["doctor"]) == 0 and not calls
     assert "probes" not in json.loads(capsys.readouterr().out)["search"]
-    assert cli.main(["doctor", "--test-search"]) == 0 and len(calls) == 4
+    assert cli.main(["doctor", "--test-search"]) == 0 and len(calls) == 6
     output = capsys.readouterr().out
     assert "secret-" not in output and "example." not in output
     probes = json.loads(output)["search"]["probes"]
-    assert set(probes) == {"sidecar:x", "sidecar:douyin", "api:tavily", "searxng"}
+    assert set(probes) == {"ddg", "bing", "sidecar:x", "sidecar:douyin", "api:tavily", "searxng"}
+    assert probes["ddg"]["normalized_hits"] == 0 and probes["bing"]["error_code"] == "upstream_error"
     assert probes["api:tavily"]["error_code"] == "auth_required"
     assert all(p["tested"] and p["configured"] and p["latency_ms"] >= 0 for p in probes.values())
     assert probes["searxng"]["ok"] and not probes["api:tavily"]["ok"]

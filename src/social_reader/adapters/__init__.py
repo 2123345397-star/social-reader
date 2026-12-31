@@ -6,10 +6,20 @@ from .._media_cache import short_link, timed
 from ..config import Settings
 from ..schemas import ErrorInfo, Platform, ResolveResult
 from ..url_guard import DOMAINS, Resolver, UrlGuardError, extract_url, matches_domain, resolve_redirects, validate_url
-from .bilibili import resolve_bilibili
 from .douyin import resolve_douyin
 from .x import resolve_x
-from .youtube import resolve_youtube
+
+
+def resolve_bilibili(*args, **kwargs):
+    from .bilibili import resolve_bilibili
+
+    return resolve_bilibili(*args, **kwargs)
+
+
+def resolve_youtube(*args, **kwargs):
+    from .youtube import resolve_youtube
+
+    return resolve_youtube(*args, **kwargs)
 
 
 def detect_platform(url: str) -> Platform:

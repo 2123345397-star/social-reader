@@ -12,7 +12,6 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import getproxies_environment, proxy_bypass_environment
 
 import httpx
-from requests.exceptions import Timeout as RequestsTimeout
 
 from ._deadline import HINT, downloaded, remaining, stage_name
 from .schemas import ErrorCode, ErrorInfo, Platform
@@ -77,6 +76,8 @@ DNS_REASON = re.compile(r"temporary failure in name resolution|name or service n
 
 
 def is_timeout(causes):
+    from requests.exceptions import Timeout as RequestsTimeout
+
     return any(isinstance(e, (TimeoutError, httpx.TimeoutException, RequestsTimeout, subprocess.TimeoutExpired))
                or re.search(r"\b(?:timed? out|timeout|readtimeout|connecttimeout)\b", str(e), re.I)
                for e in causes) and not any(isinstance(e, ssl.SSLCertVerificationError)
@@ -88,7 +89,7 @@ def retry_transient(request):
         remaining()
         try:
             return request()
-        except (OSError, httpx.TransportError, RequestsTimeout) as exc:
+        except (OSError, httpx.TransportError) as exc:
             causes = list(exception_chain(exc))
             if delay is None or any(isinstance(e, (ssl.SSLCertVerificationError, UrlGuardError))
                                     or getattr(e, "code", None) in {401, 403, 404, 410, 412, 429}

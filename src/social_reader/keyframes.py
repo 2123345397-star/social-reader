@@ -1,6 +1,4 @@
 import math
-import os
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -13,9 +11,10 @@ import httpx
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from ._native import _binary
 from ._deadline import downloaded, remaining
 from ._media_cache import cached_media, has_cached_lookup, has_cached_media, peek_lookup, remember_lookup, stage as measure, timed
-from .adapters._fields import number
+from .adapters._fields import integer, number
 from .adapters._ytdlp import access_error, options
 from .adapters.bilibili import retry_bv
 from .adapters.douyin import download_douyin_video, resolve_douyin
@@ -34,7 +33,7 @@ SheetComposer = Callable[[str, list[Path], Path, int, float], None]
 _FORMATS = {
     "video": "best[height<={height}]/bestaudio",
     "frames": "best[height<={height}][ext=mp4]/best[height<={height}]/bestvideo[height<={height}]",
-    "audio": "bestaudio/best",
+    "audio": "bestaudio/best[height<={height}]",
 }
 VIDEO_FORMAT = _FORMATS["frames"].format(height=720)
 MUXED_FORMAT = _FORMATS["video"].format(height=720)
@@ -65,6 +64,33 @@ def _probe_stream_kind(path: Path) -> str | None:
     return None
 
 
+def _cost_selector(ydl, height, limit, *, audio_cached):
+    """Use separate tracks only with comparable visuals and a known transfer saving."""
+    default = ydl.format_selector
+    video_only = ydl.build_format_selector(f"bestvideo[height<={height}]")
+    audio_only = ydl.build_format_selector("bestaudio")
+
+    def size(fmt):
+        return number(fmt.get("filesize") or fmt.get("filesize_approx")) or 0
+
+    def select(ctx):
+        preferred = list(default(ctx))
+        if len(preferred) != 1 or not preferred[0].get("height"):
+            return preferred
+        muxed = preferred[0]
+        video = next(iter(video_only(ctx)), None)
+        if not video or (video.get("height") or 0) < muxed["height"]:
+            return preferred
+        audio = {} if audio_cached else next(iter(audio_only(ctx)), None)
+        if audio is None or not (audio_cached or size(audio)):
+            return preferred
+        if 0 < size(video) <= limit and size(audio) <= limit and size(video) + size(audio) < size(muxed):
+            return [video if audio_cached else audio]
+        return preferred
+
+    return select
+
+
 def _download_video(url: str, directory: Path, opts: dict, result, factory=None):
     limit = min(opts.get("max_filesize", MEDIA_LIMIT), MEDIA_LIMIT)
 
@@ -73,7 +99,12 @@ def _download_video(url: str, directory: Path, opts: dict, result, factory=None)
         if (progress.get("downloaded_bytes") or 0) > limit:
             raise DownloadError("The video exceeds the size limit.")
 
+    opts = opts.copy()
+    compare_height = opts.pop("_compare_height", None)
+    audio_cached = opts.pop("_audio_cached", False)
     with (factory or YoutubeDL)(opts | {"progress_hooks": [check_size], "outtmpl": str(directory / "video.%(ext)s")}) as ydl:
+        if compare_height and callable(getattr(ydl, "format_selector", None)):
+            ydl.format_selector = _cost_selector(ydl, compare_height, limit, audio_cached=audio_cached)
         info = ydl.extract_info(url, download=True)
         if info:
             size_est = info.get("filesize") or info.get("filesize_approx") or 0
@@ -86,6 +117,8 @@ def _download_video(url: str, directory: Path, opts: dict, result, factory=None)
                 if path.stat().st_size > 0:
                     if (duration := number(info.get("duration"))) is not None:
                         result.metadata_duration_sec = duration
+                    result.media_width = integer(info.get("width"))
+                    result.media_height = integer(info.get("height"))
                     probed = _probe_stream_kind(path)
                     if probed:
                         kind = probed
@@ -100,7 +133,7 @@ def _download_video(url: str, directory: Path, opts: dict, result, factory=None)
 
 
 def _remote_media(result, settings, use_cookie, client, resolver, downloader, kind, process,
-                  *, asr_download=None, x_fetch_json=None, douyin_resolver=None):
+                  *, asr_download=None, x_fetch_json=None, douyin_resolver=None, compare_tracks=False):
     platform, url = result.platform, result.canonical_url
     fmt = _FORMATS[kind].format(height=settings.preview_max_height)
     limit = settings.max_download_bytes
@@ -118,7 +151,11 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                 result.metadata_duration_sec = next(
                     (m.duration_sec for m in post.media_urls if m.type == "video" and m.duration_sec is not None), None
                 )
-                return fetch(post, tmp, settings, client, resolver), "video"
+                path = fetch(post, tmp, settings, client, resolver)
+                videos = [m for m in post.media_urls if m.type == "video"]
+                if len(videos) == 1:
+                    result.media_width, result.media_height = videos[0].width, videos[0].height
+                return path, "video"
 
             def download():
                 if platform == "douyin" and not (asr_download and downloader):
@@ -132,18 +169,47 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                     return direct(post, download_douyin_video)
                 opts = options(settings, platform, cookie) | {"max_filesize": limit}
 
+                # Different selectors can end up on the same signed YouTube stream.
+                # Compare only the final selection, never subtitle or page failures.
+                stream_key = None
+
+                def check_stream(info, *, incomplete=False):
+                    nonlocal stream_key
+                    if incomplete or not info.get("url"):
+                        return None
+                    stream_key = repr((url, info["url"], info.get("format_id"), info.get("http_headers")))
+                    denied = peek_lookup("stream_denied", stream_key, settings, platform)
+                    if denied:
+                        result.error = denied
+                        result.negative_cache_hit = True
+                        result.media_cache_hit = False
+                        result.download_count = result.downloaded_bytes = 0
+                        raise DownloadError("Recently denied media stream")
+                    return None
+
+                if platform == "youtube" and neg_cache_on and settings.media_cache_ttl_sec:
+                    opts["match_filter"] = check_stream
+
                 def fetch(url):
                     if asr_download:
                         return downloader(url, tmp, opts) if downloader else asr_download(
                             url, tmp, opts, result, max_height=settings.preview_max_height,
                         )
                     opts.update(format=fmt, skip_download=False, fixup="never")
+                    if media_cache_on and settings.media_cache_ttl_sec and kind in {"video", "frames"}:
+                        audio_cached = kind == "frames" and has_cached_media(result, settings, "audio")
+                        if compare_tracks or audio_cached:
+                            opts.update(_compare_height=settings.preview_max_height, _audio_cached=audio_cached)
                     return downloader(url, tmp, opts) if downloader else _download_video(url, tmp, opts, result)
 
                 try:
                     return retry_bv(url, fetch) if platform == "bilibili" else fetch(url)
                 except (DownloadError, ExtractorError, OSError, ValueError, KeyError) as exc:
+                    if result.negative_cache_hit:
+                        return None
                     error = access_error(exc, platform, settings)
+                    if stream_key and error.code == "auth_required" and "HTTP 403" in error.message:
+                        remember_lookup("stream_denied", stream_key, settings, platform, error, max_ttl=30.0)
                     if (platform == "x" and downloader is None and cookie is None
                             and error.code not in {"tls_error", "rate_limited"}):
                         cache_on = client is None and resolver is None and x_fetch_json is None
@@ -177,8 +243,8 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                 hint = exc.hint or ("Use resolve_link to inspect the image URLs directly." if "image note" in exc.message else None)
                 result.error = ErrorInfo(code=exc.code, message=exc.message, hint=hint, stage=exc.stage)
                 path = None
-            if not path and neg_cache_on and result.error:
-                if result.error.code == "too_large" or (platform == "youtube" and result.error.code in {"auth_required", "rate_limited"}):
+            if not path and neg_cache_on and result.error and not result.negative_cache_hit:
+                if result.error.code == "too_large" or (platform == "youtube" and result.error.code == "rate_limited"):
                     remember_lookup("neg_fail", neg_key, settings, platform, result.error, max_ttl=60.0)
             return process(path) if path else result
 
@@ -199,15 +265,6 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
             elif cover not in final.error.hint:
                 final.error.hint = f"{final.error.hint} {hint_suffix}"
     return final
-
-
-def _binary(name: str, configured: str | None) -> str | None:
-    if configured:
-        path = Path(configured).expanduser().resolve()
-        if path.is_file() and os.access(path, os.X_OK) and (os.name != "nt" or path.suffix.lower() == ".exe"):
-            return str(path)
-        return None
-    return shutil.which(name)
 
 
 def _run(args: list[str], timeout: float, cwd: Path | None = None) -> subprocess.CompletedProcess:

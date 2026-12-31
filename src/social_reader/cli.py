@@ -12,23 +12,18 @@ from dataclasses import replace
 from importlib import import_module
 from threading import Thread
 from time import perf_counter
-from urllib.request import getproxies_environment
 
 from . import __version__
-from .adapters import resolve_link
-from .audio import extract_audio
+from ._commands import extract_audio, extract_keyframes, get_transcript, resolve_link, search_social
 from ._deadline import budget, operation, progress, remaining, run_with_timeout, timeout_error
-from ._asr_worker import TranscriptState
-from ._media_cache import remember_lookup
+from ._native import _binary, _disable_asr_telemetry, _native_stdout_to_stderr
 from .config import CA_ENV, Settings
-from .keyframes import _binary, extract_keyframes
-from .ocr import _installed, _tsv_capable
-from .schemas import AudioResult, ErrorInfo, KeyframeResult, ReadResult, ResolveResult, SearchResult, TranscriptResult, output_payload
-from .search import search_social
-from .search.pipeline import _provider_chain as _search_provider_chain
-from .search.pipeline import get_search_provider_statuses
-from .transcript import _disable_asr_telemetry, _native_stdout_to_stderr, get_transcript
-from .url_guard import UrlGuardError, classify_network_error
+
+
+def _installed(*args):
+    from .ocr import _installed
+
+    return _installed(*args)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -84,7 +79,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--media-type", choices=("any", "video", "image", "text"), default="any", help="Filter search hits by media type (default any).")
 
     doctor = sub.add_parser("doctor", help="Check local tools and sanitized cloud settings.")
-    doctor.add_argument("--test-search", action="store_true", help="Probe configured search providers.")
+    doctor.add_argument("--test-search", action="store_true", help="Probe DDG, Bing and configured search providers.")
     for command in (p_resolve, p_transcript, p_frames, p_audio, read, p_search, doctor):
         command.add_argument("--cloud", action="store_true", help="Trust environment proxies and system CAs.")
         command.add_argument("--allow-fake-ip", action="store_true", help="Trust Fake-IP DNS in 198.18.0.0/15.")
@@ -94,6 +89,9 @@ def _build_parser() -> argparse.ArgumentParser:
             command.add_argument("--resolve-timeout", type=_seconds, help="Metadata resolve stage cap in seconds (default 15).")
             command.add_argument("--subtitles-timeout", type=_seconds, help="Subtitles lookup/download stage cap in seconds (default 20).")
             command.add_argument("--progress", action="store_true", help="Report stage timings to stderr.")
+    for command in (p_transcript, p_frames, p_audio, read):
+        command.add_argument("--max-height", type=int, help="Preview download height (144-2160).")
+        command.add_argument("--max-download-mb", type=int, help="Media download limit in MiB (1-256).")
     for command in (p_resolve, p_frames, read, p_search):
         command.add_argument("--lean", action="store_true", help="Omit nulls and redundant sheet metadata.")
     return parser
@@ -116,8 +114,6 @@ def _speech_options(p_transcript):
 
 
 def _frame_options(p_frames, sheet=False):
-    p_frames.add_argument("--max-height", type=int, help="Preview download height (144-2160).")
-    p_frames.add_argument("--max-download-mb", type=int, help="Media download limit in MiB (1-256).")
     p_frames.add_argument("--fast-visual", action="store_true", help="Sample fewer short-clip frames and skip duplicate OCR.")
     p_frames.add_argument("--count", type=int, default=6, help="Number of frames to sample (1-12, default 6).")
     p_frames.add_argument("--max-width", type=int, default=1024, help="Maximum frame/sheet width in px (128-2048).")
@@ -159,6 +155,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             with _native_stdout_to_stderr():
                 payload = _doctor(settings, args.test_search)
         else:
+            from .schemas import output_payload
+
             with budget(settings.total_timeout_sec, args.progress), _native_stdout_to_stderr():
                 result = _execute(args)
             payload = output_payload(result, getattr(args, "lean", False))
@@ -169,27 +167,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _probe_search(name, settings):
-    from .search.providers import search_api, search_searxng, search_sidecar
+    from .search.providers import search_api, search_searxng, search_sidecar, search_ddg_html, search_bing_public
+    from .search import normalize_hit
+    from .url_guard import UrlGuardError
 
     def probe():
         if name.startswith("sidecar:"):
             return search_sidecar(name.split(":")[1], "test", 1, settings)
-        provider = search_searxng if name == "searxng" else search_api
+        provider = {"ddg": search_ddg_html, "bing": search_bing_public, "searxng": search_searxng}.get(name, search_api)
         return provider("site:x.com test", 1, settings)
 
     started = perf_counter()
     code = None
     try:
-        run_with_timeout(probe, min(5, settings.timeout_sec), "search")
+        hits = run_with_timeout(probe, min(5, settings.timeout_sec), "search")
     except UrlGuardError as exc:
         code = exc.code
     except Exception:
         code = "upstream_error"
-    return dict(configured=True, tested=True, ok=code is None, latency_ms=round((perf_counter() - started) * 1000),
+    platform = "douyin" if name == "sidecar:douyin" else "x"
+    return dict(platform=platform, normalized_hits=None if code else sum(
+                    normalize_hit(hit, platform) is not None for hit in hits),
+                configured=True, tested=True, ok=code is None, latency_ms=round((perf_counter() - started) * 1000),
                 error_code=code, hint="Check provider access, credentials and connectivity." if code else None)
 
 
 def _doctor(settings, test_search=False):
+    from urllib.request import getproxies_environment
+
+    from .ocr import _tsv_capable
+    from .search.pipeline import _provider_chain as _search_provider_chain, get_search_provider_statuses
+
     tools = {}
     for name in ("ffmpeg", "ffprobe", "tesseract"):
         path = _binary(name, getattr(settings, name + "_path"))
@@ -264,7 +272,7 @@ def _doctor(settings, test_search=False):
         ),
     }
     if test_search:
-        search_info["probes"] = {name: _probe_search(name, settings) for name in configured_search}
+        search_info["probes"] = {name: _probe_search(name, settings) for name in [*configured_search, "ddg", "bing"]}
     return dict(ok=True, version=__version__, python=sys.version.split()[0], **tools, asr=packages, network=network, search=search_info)
 
 
@@ -279,12 +287,17 @@ def _speech_budget(args):
 
 
 def _call(args, name, func, timings, *, context=None):
+    from .schemas import AudioResult, ErrorInfo, KeyframeResult, ResolveResult, SearchResult, TranscriptResult
+    from .url_guard import UrlGuardError, classify_network_error
+
     started = perf_counter()
     progress(f"{name} start")
 
-    state = TranscriptState() if args.console and name == "transcript" else None
-    if state:
-        args.transcript_state = state
+    state = None
+    if args.console and name == "transcript":
+        from ._asr_worker import TranscriptState
+
+        state = args.transcript_state = TranscriptState()
 
     try:
         with operation(name, check_after=False), (_speech_budget(args) if name == "transcript" else nullcontext()):
@@ -374,16 +387,19 @@ def _execute(args):
                 (m.cover_url for m in post.media_urls if m.cover_url), None
             )
             if cover:
+                from ._media_cache import remember_lookup
+
                 remember_lookup("cover", post.canonical_url, args.settings, "youtube", cover)
         source = post.canonical_url if post.ok and post.canonical_url else args.url_or_text
         blocked = post.error and post.error.code in {"ssrf_blocked", "tls_error", "auth_required", "rate_limited", "not_found"}
-        x_non_av = post.ok and post.platform == "x" and post.media_status == "confirmed_non_av"
+        non_av = post.ok and post.media_status == "confirmed_non_av"
         speech = None
-        if not (args.no_transcript or blocked or x_non_av):
+        if not (args.no_transcript or blocked or non_av):
             speech = _call(args, "transcript", lambda: _speech(args, source), timings, context=post if post.ok else None)
         frames = None
-        want_keyframes = bool(args.keyframes or args.ocr or (args.keyframes_on_no_speech and speech is not None and not speech.ok))
-        if not blocked and not x_non_av and want_keyframes:
+        no_speech = speech is not None and not (speech.ok and speech.full_text.strip())
+        want_keyframes = args.keyframes or args.ocr or (args.keyframes_on_no_speech and no_speech)
+        if not blocked and not non_av and want_keyframes:
             frames = _call(args, "keyframes", lambda: _frames(args, source), timings, context=post if post.ok else None)
         timings.setdefault("transcript_ms", 0)
         timings.setdefault("keyframes_ms", 0)
@@ -397,6 +413,8 @@ def _execute(args):
 
 
 def _read_result(args, post, speech, frames, timings):
+    from .schemas import ReadResult
+
     def status(item):
         if item is None:
             return "skipped"
@@ -404,15 +422,17 @@ def _read_result(args, post, speech, frames, timings):
 
     items = [item for item in (post, speech, frames) if item is not None]
     ok = any(item.ok for item in items)
-    transcript = bool(speech and speech.ok)
-    visual = bool(frames and frames.ok and (frames.frames or frames.ocr_text))
-    image = any(m.type == "image" for m in post.media_urls)
-    nonvideo = (post.ok and post.platform in {"x", "douyin"} and
-                not any(m.type in {"video", "audio"} for m in post.media_urls)
-                and "/video/" not in (post.canonical_url or ""))
-    content = transcript or visual or (nonvideo and bool(post.text_content.strip() or image))
+    transcript = bool(speech and speech.ok and speech.full_text.strip())
+    visual = bool(frames and frames.ok and (
+        any(f.size_bytes > 0 for f in frames.frames) or (frames.ocr_text or "").strip()
+    ))
+    text = bool(post.ok and post.text_content.strip())
+    image_links = bool(post.ok and any(m.type == "image" and m.url for m in post.media_urls))
+    # Captions and thumbnails alone cannot establish the contents of a possible video.
+    text_post = text and post.media_status == "confirmed_non_av"
+    content = transcript or visual or text_post
     kind = ("mixed" if transcript and visual else "transcript" if transcript else
-            "visual" if visual or (nonvideo and image) else "metadata_only" if post.ok else "unavailable")
+            "visual" if visual else "text" if text_post else "metadata_only" if post.ok else "unavailable")
     stages = dict(resolve=status(post), subtitles="skipped", asr="skipped", keyframes=status(frames), ocr="skipped")
     if speech:
         if not args.no_subtitles:
@@ -435,9 +455,9 @@ def _read_result(args, post, speech, frames, timings):
             stages["ocr"] = frames.error.code
     if speech is None:
         tr_quality = None
-    elif speech.ok:
+    elif transcript:
         tr_quality = "high" if speech.source == "subtitles" else ((speech.asr_metrics or {}).get("model_confidence") or "medium")
-    elif speech.error and speech.error.code == "no_transcript":
+    elif speech.ok or (speech.error and speech.error.code == "no_transcript"):
         tr_quality = "none"
     else:
         tr_quality = "unavailable"
@@ -449,21 +469,21 @@ def _read_result(args, post, speech, frames, timings):
             or (tr_quality in {"high", "medium"} and not is_tiny)
         )
     )
-    visual_avail = bool(visual or (nonvideo and image))
     low_conf_asr = bool(transcript and speech.source == "local_asr" and tr_quality == "low")
     tr_review_recommended = bool(transcript and not reliable_tr)
     if not ok:
         overall_quality = "unavailable"
-    elif reliable_tr or (visual_avail and (not frames or frames.ocr_quality == "high")):
+    elif reliable_tr or (visual and frames.ocr_quality == "high"):
         overall_quality = "reliable"
-    elif tr_review_recommended or visual_avail:
-        overall_quality = "low" if low_conf_asr and not visual_avail else "usable_with_caveats"
+    elif tr_review_recommended or visual or text_post:
+        overall_quality = "low" if low_conf_asr and not visual else "usable_with_caveats"
     elif post.ok:
         overall_quality = "metadata_only"
     else:
         overall_quality = "unavailable"
     quality_summary = {
         "overall_quality": overall_quality,
+        "accuracy_verified": False,
         "ocr_status": stages["ocr"],
         "ocr_quality": frames.ocr_quality if frames else None,
         "transcript_status": (
@@ -472,22 +492,22 @@ def _read_result(args, post, speech, frames, timings):
         "transcript_confidence": tr_quality,
         "reliable_transcript_available": reliable_tr,
         "transcript_review_recommended": tr_review_recommended,
-        "visual_content_available": visual_avail,
+        "visual_content_available": visual,
     }
     if tr_review_recommended:
         quality_summary["review_hint"] = (
-            "Transcript came from low-confidence or fast tiny ASR; consider re-running with --asr-model base/small or inspecting keyframes."
+            "Cross-check tiny or uncertain ASR against titles, captions and frames. "
+            "For precise wording, retry with --asr-model base or small."
         )
     if transcript and speech.source == "local_asr":
-        quality_summary["accuracy_verified"] = False
         quality_summary["transcript_accuracy_note"] = (
-            "Local ASR confidence reflects model certainty, not guaranteed factual/terminology accuracy; "
-            "re-run with --asr-model base/small or verify technical terms when precision is critical."
+            "ASR confidence does not verify facts or terminology."
         )
     return ReadResult(ok=ok, resolve=post, transcript=speech, keyframes=frames, content_read=content,
                       partial_success=ok and (any(not item.ok for item in items) or stages["ocr"] == "unavailable" or low_conf_asr),
+                      post_text_available=text, image_links_available=image_links,
                       content_status=kind, transcript_quality=tr_quality, transcript_confidence=tr_quality,
-                      reliable_transcript_available=reliable_tr, visual_content_available=visual_avail,
+                      reliable_transcript_available=reliable_tr, visual_content_available=visual,
                       quality_summary=quality_summary, stages=stages, timings_ms=timings)
 
 

@@ -1,16 +1,15 @@
 import os
 import re
 import subprocess
-import sys
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from functools import lru_cache
 from importlib.util import find_spec
 from inspect import signature
 from pathlib import Path
 from tempfile import gettempdir
-from threading import Lock, RLock
+from threading import Lock
 from time import perf_counter, sleep
 from traceback import walk_tb
 from urllib.parse import urlsplit
@@ -19,6 +18,7 @@ import httpx
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from ._native import _disable_asr_telemetry, _native_stdout_to_stderr
 from ._deadline import progress, remaining, run_with_timeout
 from ._media_cache import has_cached_lookup, short_link, stage, timed
 from .adapters import detect_platform, routed_url
@@ -108,34 +108,8 @@ def _route(raw, result, settings, http_client, resolver, use_byo_cookie):
         result.id, result.canonical_url = _target(url, result.platform, settings, http_client, resolver, use_byo_cookie)
 
 
-_stdout_lock = RLock()
-
-
-@contextmanager
-def _native_stdout_to_stderr():
-    # Native libraries can write straight to fd 1, bypassing Python streams.
-    with _stdout_lock:
-        for stream in (sys.stdout, sys.stderr):
-            with suppress(AttributeError, OSError, ValueError):
-                stream.flush()
-        saved = None
-        try:
-            with suppress(AttributeError, OSError, ValueError):
-                os.fstat(2)
-                saved = os.dup(1)
-                os.dup2(2, 1)
-            with redirect_stdout(sys.stderr):
-                yield
-        finally:
-            if saved is not None:
-                try:
-                    os.dup2(saved, 1)
-                finally:
-                    os.close(saved)
-
-
 _model_lock = Lock()
-_AUDIO_FORMAT = "bestaudio[filesize<={mb}M]/bestaudio/best[height<={height}]/best"
+_AUDIO_FORMAT = "bestaudio[filesize<={mb}M]/bestaudio/best[height<={height}]"
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,95})?")
 _SIMPLIFIED_ZH_PROMPT = "以下是简体中文内容。"
 _MODEL_SIZE_HINT = {
@@ -256,16 +230,6 @@ def _decode_audio(audio, settings, *, probe_only=False):
     if len(pcm) >= MEDIA_LIMIT:
         raise ValueError("Decoded audio exceeds the memory limit.")
     return np.frombuffer(pcm, dtype="<f4")
-
-
-def _disable_asr_telemetry():
-    for key in ("HF_HUB_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ORT_DISABLE_TELEMETRY",
-                "HF_HUB_DISABLE_PROGRESS_BARS"):
-        os.environ.setdefault(key, "1")
-    with _native_stdout_to_stderr(), suppress(Exception):
-        import onnxruntime as ort
-
-        ort.disable_telemetry_events()
 
 
 def _speech_seconds(samples):
@@ -727,12 +691,16 @@ def get_transcript(
     if local:
         return recognize(local)
     from .keyframes import _remote_media
+    from ._media_cache import has_cached_media
 
     try:
         muxed = prefer_muxed and platform in {"x", "youtube", "bilibili"} and not audio_downloader
+        if muxed and not use_byo_cookie and has_cached_media(result, settings, "audio"):
+            muxed = False
         return _remote_media(result, settings, use_byo_cookie or result.auth_mode_used == "byo_cookie",
                              http_client, resolver, audio_downloader, "video" if muxed else "audio", recognize,
-                             asr_download=None if muxed else _download_audio, x_fetch_json=x_fetch_json)
+                             asr_download=None if muxed else _download_audio, x_fetch_json=x_fetch_json,
+                             compare_tracks=muxed)
     except UrlGuardError as exc:
         result.error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage=exc.stage)
     except Exception as exc:
