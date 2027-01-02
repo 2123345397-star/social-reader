@@ -1,8 +1,11 @@
+import http.client
+import json
 import os
 import re
 import socket
 import ssl
 import subprocess
+import zlib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from ipaddress import IPv6Address, ip_address, ip_network
@@ -21,6 +24,7 @@ DOMAINS: dict[Platform, tuple[str, ...]] = {
     "x": ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "t.co"),
     "bilibili": ("bilibili.com", "b23.tv"),
     "youtube": ("youtube.com", "youtu.be"),
+    "instagram": ("instagram.com", "instagr.am"),
 }
 Resolver = Callable[[str], Iterable[str]]
 URL_PATTERN = re.compile(r"""https?://[^\s<>"'“”‘’，。！？]+""", re.IGNORECASE)
@@ -84,21 +88,69 @@ def is_timeout(causes):
                                             or "certificate_verify_failed" in str(e).lower() for e in causes)
 
 
+TRANSIENT_ERRORS = (
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    ssl.SSLEOFError,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.DecodingError,
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    json.JSONDecodeError,
+    zlib.error,
+    EOFError,
+)
+RETRY_EXCEPTIONS = (
+    OSError,
+    httpx.HTTPError,
+    http.client.HTTPException,
+    json.JSONDecodeError,
+    zlib.error,
+    EOFError,
+)
+NON_RETRYABLE_STATUS_CODES = {401, 403, 404, 410, 412, 429}
+NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:401|403|404|410|412|429)\b")
+BODY_PARSE_ERRORS = (
+    json.JSONDecodeError,
+    http.client.IncompleteRead,
+    zlib.error,
+    EOFError,
+    httpx.RemoteProtocolError,
+)
+
+
+def is_transient_error(exc_or_causes: BaseException | Iterable[BaseException]) -> bool:
+    causes = list(exception_chain(exc_or_causes)) if isinstance(exc_or_causes, BaseException) else list(exc_or_causes)
+    for err in causes:
+        if isinstance(err, (ssl.SSLCertVerificationError, UrlGuardError)):
+            return False
+        if getattr(err, "code", None) in NON_RETRYABLE_STATUS_CODES:
+            return False
+        if isinstance(err, httpx.HTTPStatusError) and err.response is not None and (
+            err.response.status_code in NON_RETRYABLE_STATUS_CODES
+        ):
+            return False
+        message = str(err)
+        if "certificate_verify_failed" in message.lower():
+            return False
+        if not isinstance(err, BODY_PARSE_ERRORS) and NON_RETRYABLE_STATUS_RE.search(message):
+            return False
+    return is_timeout(causes) or any(isinstance(err, TRANSIENT_ERRORS) for err in causes)
+
+
+_is_transient = is_transient_error
+
+
 def retry_transient(request):
     for delay in (0.4, 1.0, None):
         remaining()
         try:
             return request()
-        except (OSError, httpx.TransportError) as exc:
+        except RETRY_EXCEPTIONS as exc:
             causes = list(exception_chain(exc))
-            if delay is None or any(isinstance(e, (ssl.SSLCertVerificationError, UrlGuardError))
-                                    or getattr(e, "code", None) in {401, 403, 404, 410, 412, 429}
-                                    or re.search(r"certificate_verify_failed|\b(?:401|403|404|410|412|429)\b",
-                                                 str(e), re.I) for e in causes):
-                raise
-            if not is_timeout(causes) and not any(
-                isinstance(e, (ConnectionResetError, httpx.RemoteProtocolError)) for e in causes
-            ):
+            if delay is None or not is_transient_error(causes):
                 raise
             if remaining() <= delay:
                 raise
@@ -410,6 +462,7 @@ MEDIA_PROXY_DOMAINS = (
     "twimg.com", "douyinvod.com", "douyinpic.com", "douyincdn.com", "byteimg.com", "pstatp.com",
     "jspcdn.cn", "zjcdn.com", "snssdk.com", "amemv.com",
     "bilivideo.com", "bilivideo.cn", "hdslb.com", "googlevideo.com", "ytimg.com",
+    "cdninstagram.com", "fbcdn.net",
 )
 
 
@@ -448,25 +501,32 @@ def guarded_public_media_download(url: str, destination: Path, *, timeout: float
                     response.raise_for_status()
                     if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                         raise UrlGuardError("upstream_error", "The media response used an unexpected encoding.")
-                    if int(response.headers.get("Content-Length", 0)) > limit:
+                    expected_length = int(response.headers.get("Content-Length", 0))
+                    if expected_length > limit:
                         raise UrlGuardError("too_large", "The video exceeds the configured download limit.",
                                             "Try a lower-resolution stream or a shorter video.")
                     if destination.exists():
                         destination.unlink(missing_ok=True)
+                    written = 0
                     with destination.open("xb") as stream:
                         for chunk in response.iter_bytes(chunk_size=64 * 1024):
                             if stream.tell() + len(chunk) > limit:
                                 raise UrlGuardError("too_large", "The video exceeds the configured download limit.",
                                                     "Try a lower-resolution stream or a shorter video.")
                             stream.write(chunk)
-                            downloaded(stream.tell())
+                            written = stream.tell()
+                            downloaded(written)
+                    if expected_length > 0 and written < expected_length:
+                        raise httpx.RemoteProtocolError(
+                            f"Incomplete media download: received {written} of {expected_length} bytes."
+                        )
                     return destination
         except UrlGuardError:
             destination.unlink(missing_ok=True)
             raise
         except (httpx.HTTPError, OSError) as exc:
             destination.unlink(missing_ok=True)
-            if attempt < max_attempts - 1 and _is_transient(exc):
+            if attempt < max_attempts - 1 and is_transient_error(exc):
                 delay = (0.4, 1.0)[min(attempt, 1)]
                 if remaining(timeout) > delay + 0.5:
                     sleep(delay)

@@ -349,3 +349,42 @@ def test_mcp_token_saving_defaults(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "read_audio", fake_audio)
     asyncio.run(mcp.call_tool("extract_audio", {"url_or_local_path": "clip.mp4"}))
     assert seen_audio["include_events"] is False
+
+
+def test_mcp_search_youtube_and_instagram(monkeypatch):
+    seen: list[tuple[str, str, str]] = []
+
+    def fake_search(platform, query, *, limit, resolve, provider, expand_sug):
+        seen.append((platform, query, provider))
+        return SearchResult(
+            platform=platform,
+            query=query,
+            provider_used="youtube" if platform == "youtube" else "bing",
+            hits=[
+                SearchHit(
+                    url="https://www.youtube.com/watch?v=dQw4w9WgXcQ" if platform == "youtube" else "https://www.instagram.com/p/DLpwscZRshj/",
+                    canonical_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ" if platform == "youtube" else "https://www.instagram.com/p/DLpwscZRshj/",
+                    video_id="dQw4w9WgXcQ" if platform == "youtube" else "DLpwscZRshj",
+                    channel="TechTV" if platform == "youtube" else None,
+                    duration_text="10:00" if platform == "youtube" else None,
+                    view_count_text="500K views" if platform == "youtube" else None,
+                    published_text="1 day ago" if platform == "youtube" else None,
+                    source="youtube" if platform == "youtube" else "bing",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(server, "run_search", fake_search)
+    yt = asyncio.run(mcp.call_tool("search_social_links", {"platform": "youtube", "query": "ai", "provider": "youtube"}))
+    yt_data = _structured(yt)
+    assert yt_data["ok"] is True and yt_data["platform"] == "youtube"
+    assert yt_data["hits"][0]["channel"] == "TechTV"
+    assert yt_data["hits"][0]["duration_text"] == "10:00"
+    assert yt_data["hits"][0]["view_count_text"] == "500K views"
+    assert yt_data["hits"][0]["published_text"] == "1 day ago"
+
+    ig = asyncio.run(mcp.call_tool("search_social_links", {"platform": "instagram", "query": "coffee"}))
+    ig_data = _structured(ig)
+    assert ig_data["ok"] is True and ig_data["platform"] == "instagram" and ig_data["hits"][0]["video_id"] == "DLpwscZRshj"
+    assert seen == [("youtube", "ai", "youtube"), ("instagram", "coffee", "auto")]
+

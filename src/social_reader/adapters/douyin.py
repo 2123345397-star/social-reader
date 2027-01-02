@@ -1,5 +1,7 @@
+import http.client
 import json
 import re
+import zlib
 from pathlib import Path
 from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
@@ -27,9 +29,13 @@ from ..url_guard import (
 )
 from ._fields import epoch_utc, hashtags, http_url, identifier, integer, items, number, record, text
 
-POST_PATH = re.compile(r"/(?:share/)?(video|note|slides)/([0-9]+)/?")
+POST_PATH = re.compile(r"/(?:share/)?(video|note|slides|article|gallery)/([0-9]+)/?")
+NOTE_MODAL_SUFFIXES = ("/note", "/slides", "/article", "/gallery")
 POST_ID = re.compile(r"[0-9]+")
 ROUTER_DATA = re.compile(r"window\._ROUTER_DATA\s*=\s*")
+AUDIO_EXTENSIONS = (".mp3", ".m4a", ".aac")
+NOTE_AWEME_TYPES = {2, 68, 150}
+NOT_FOUND_FILTER_TOKENS = ("NOT_EXIST", "NOT_FOUND", "DELETE", "REMOVED")
 MOBILE_USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -50,7 +56,7 @@ def _post_parts(url: str) -> tuple[str, str] | None:
         return ("video" if kind == "video" else "note"), post_id
     modal_id = parse_qs(parts.query).get("modal_id", [""])[0]
     if POST_ID.fullmatch(modal_id):
-        return ("note" if parts.path.rstrip("/").endswith(("/note", "/slides")) else "video"), modal_id
+        return ("note" if parts.path.rstrip("/").endswith(NOTE_MODAL_SUFFIXES) else "video"), modal_id
     return None
 
 
@@ -61,6 +67,11 @@ def _canonical(kind: str, post_id: str) -> str:
 def _media_url(value) -> str | None:
     if url := http_url(value):
         return url
+    if isinstance(value, list):
+        for candidate in value:
+            if url := http_url(candidate):
+                return url
+        return None
     data = record(value)
     for candidate in items(data.get("url_list")):
         if url := http_url(candidate):
@@ -68,15 +79,98 @@ def _media_url(value) -> str | None:
     return None
 
 
+def _image_url(item) -> str | None:
+    image = record(item)
+    return (
+        _media_url(item)
+        or _media_url(image.get("display_image"))
+        or _media_url(image.get("watermark_free_download_url_list"))
+        or _media_url(image.get("download_url_list"))
+        or _media_url(image.get("label_large"))
+    )
+
+
+def _text_extra_title(raw_desc: str, text_extra: list) -> str | None:
+    if not raw_desc:
+        return None
+    for entry in text_extra:
+        span = record(entry)
+        if integer(span.get("type")) != 7:
+            continue
+        start = integer(span.get("start"))
+        end = integer(span.get("end"))
+        if start is not None and end is not None and 0 <= start < end <= len(raw_desc):
+            if extracted := text(raw_desc[start:end]):
+                return extracted
+    return None
+
+
+def _looks_like_audio_uri(value: str | None) -> bool:
+    if not value:
+        return False
+    lowered = value.lower()
+    path = urlsplit(lowered).path if "://" in lowered else lowered.split("?", 1)[0]
+    return path.endswith(AUDIO_EXTENSIONS) or "/ies-music-" in lowered or "ies-music-" in path
+
+
+def _is_audio_placeholder_video(
+    video: dict, url: str | None, duration: float | None, width: int | None, height: int | None,
+) -> bool:
+    if (duration or 0) > 0 or (width or 0) > 0 or (height or 0) > 0:
+        return False
+    play_addr = record(video.get("play_addr"))
+    play_addr_h264 = record(video.get("play_addr_h264"))
+    candidates = [
+        url,
+        text(play_addr.get("uri")),
+        text(play_addr_h264.get("uri")),
+        *(text(candidate) for candidate in items(play_addr.get("url_list"))),
+        *(text(candidate) for candidate in items(play_addr_h264.get("url_list"))),
+    ]
+    return any(_looks_like_audio_uri(candidate) for candidate in candidates)
+
+
 def _normalize(post: dict, kind: str, post_id: str, *, settings: Settings | None = None) -> ResolveResult:
-    caption = text(post.get("desc")) or ""
+    raw_desc = post.get("desc") if isinstance(post.get("desc"), str) else ""
+    caption = text(raw_desc) or text(post.get("caption")) or ""
+    article_info = record(post.get("article_info"))
+    image_post_info = record(post.get("image_post_info"))
+    text_extra = items(post.get("text_extra"))
+
+    text_content = caption
+    article_body = (
+        text(article_info.get("article_content"))
+        or text(article_info.get("content"))
+        or text(article_info.get("abstract"))
+    )
+    if article_body and article_body not in text_content:
+        text_content = f"{text_content}\n\n{article_body}" if text_content else article_body
+    if not text_content:
+        text_content = text(record(post.get("seo_info")).get("ocr_content")) or ""
+
+    explicit_title = (
+        text(post.get("title"))
+        or text(post.get("item_title"))
+        or text(post.get("preview_title"))
+        or text(post.get("long_title"))
+        or text(article_info.get("title"))
+        or text(image_post_info.get("title"))
+        or _text_extra_title(raw_desc, text_extra)
+    )
+    if explicit_title:
+        title = explicit_title
+    elif caption and len(caption) <= 120 and "\n" not in caption:
+        title = caption
+    else:
+        title = None
+
     author_data = record(post.get("author"))
     author_handle = identifier(author_data.get("unique_id")) or identifier(author_data.get("short_id"))
     author_url = http_url(author_data.get("url"))
     if not author_url and (sec_id := text(author_data.get("sec_uid"))):
         if re.fullmatch(r"[A-Za-z0-9_-]+", sec_id):
             author_url = f"https://www.douyin.com/user/{sec_id}"
-    raw_tags = [text(record(tag).get("hashtag_name")) for tag in items(post.get("text_extra"))]
+    raw_tags = [text(record(tag).get("hashtag_name")) for tag in text_extra]
     stats = record(post.get("statistics"))
     metrics = {
         key: count
@@ -90,21 +184,33 @@ def _normalize(post: dict, kind: str, post_id: str, *, settings: Settings | None
         if (count := integer(stats.get(field))) is not None
     }
 
-    raw_images = items(post.get("images")) or items(record(post.get("image_post_info")).get("images"))
+    raw_images = (
+        items(post.get("images"))
+        or items(image_post_info.get("images"))
+        or items(post.get("image_infos"))
+    )
+    aweme_type = integer(post.get("aweme_type"))
+    is_note = bool(raw_images) or aweme_type in NOTE_AWEME_TYPES or bool(article_info)
     media = []
-    if raw_images:
+    if is_note:
         kind = "note"
         for item in raw_images:
             image = record(item)
-            if url := _media_url(item) or _media_url(image.get("display_image")):
+            if url := _image_url(item):
+                display = record(image.get("display_image"))
                 media.append(MediaItem(
-                    type="image", url=url, width=integer(image.get("width")),
-                    height=integer(image.get("height")),
+                    type="image",
+                    url=url,
+                    width=integer(image.get("width")) or integer(display.get("width")),
+                    height=integer(image.get("height")) or integer(display.get("height")),
                 ))
-    elif kind == "video":
+    else:
         video = record(post.get("video"))
         url = _media_url(video.get("play_addr")) or _media_url(video.get("play_addr_h264"))
         width, height = integer(video.get("width")), integer(video.get("height"))
+        duration = number(video.get("duration"))
+        if duration is None:
+            duration = number(post.get("duration"))
         if settings and (not url or (height and height > settings.preview_max_height)):
             # Prefer the largest fitting rendition. Keep the public source if no variant is known.
             choices = []
@@ -117,10 +223,10 @@ def _normalize(post: dict, kind: str, post_id: str, *, settings: Settings | None
                         choices.append((h, integer(addr.get("width")), candidate))
             if choices:
                 height, width, url = max(choices, key=lambda item: item[0])
-        if url:
-            duration = number(video.get("duration"))
-            if duration is None:
-                duration = number(post.get("duration"))
+        if _is_audio_placeholder_video(video, url, duration, width, height):
+            kind = "note"
+        elif url:
+            kind = "video"
             media.append(MediaItem(
                 type="video",
                 url=url,
@@ -134,7 +240,7 @@ def _normalize(post: dict, kind: str, post_id: str, *, settings: Settings | None
         platform="douyin",
         id=post_id,
         canonical_url=_canonical(kind, post_id),
-        title=text(post.get("title")) or caption or None,
+        title=title,
         author=Author(
             name=text(author_data.get("nickname")),
             handle=author_handle,
@@ -142,29 +248,60 @@ def _normalize(post: dict, kind: str, post_id: str, *, settings: Settings | None
             url=author_url,
         ) if author_data else None,
         published_at=epoch_utc(post.get("create_time")),
-        text_content=caption,
-        tags=hashtags(raw_tags, caption),
+        text_content=text_content,
+        tags=hashtags(raw_tags, text_content),
         public_metrics=metrics,
         media_urls=media,
         media_status="confirmed_av" if kind == "video" else "confirmed_non_av",
     )
 
 
-def _mobile_post(html: str) -> dict:
+def _is_not_found_filter(entries: list) -> bool:
+    for entry in entries:
+        reason = (text(record(entry).get("filter_reason")) or "").upper()
+        if reason and any(token in reason for token in NOT_FOUND_FILTER_TOKENS):
+            return True
+    return False
+
+
+def _parse_mobile_post(html: str) -> tuple[dict, bool]:
     decoder = json.JSONDecoder()
+    last_json_error: json.JSONDecodeError | None = None
+    not_found = False
     for match in ROUTER_DATA.finditer(html):
         try:
             data, _ = decoder.raw_decode(html, match.end())
-        except ValueError:
+        except json.JSONDecodeError as exc:
+            last_json_error = exc
             continue
         for page, value in record(record(data).get("loaderData")).items():
-            if page.startswith(("video_", "note_", "slides_")):
+            if page.startswith(("video_", "note_", "slides_", "article_")):
                 loader = record(value)
-                info = record(loader.get("videoInfoRes") or loader.get("noteInfoRes"))
-                posts = items(info.get("item_list"))
-                if posts and record(posts[0]):
-                    return posts[0]
-    return {}
+                if detail := record(loader.get("aweme_detail")):
+                    return detail, False
+                if _is_not_found_filter(items(loader.get("filter_list"))):
+                    not_found = True
+                for key in ("videoInfoRes", "noteInfoRes", "articleInfoRes"):
+                    info = record(loader.get(key))
+                    if not info:
+                        continue
+                    posts = items(info.get("item_list"))
+                    if posts and record(posts[0]):
+                        return posts[0], False
+                    if detail := record(info.get("aweme_detail")):
+                        return detail, False
+                    if _is_not_found_filter(items(info.get("filter_list"))):
+                        not_found = True
+    if not_found:
+        return {}, True
+    if last_json_error is not None:
+        raise last_json_error
+    return {}, False
+
+
+def _mobile_post(html: str) -> dict:
+    post, _ = _parse_mobile_post(html)
+    return post
 
 
 def _api_post(
@@ -175,34 +312,42 @@ def _api_post(
     api_headers = {"User-Agent": settings.user_agent}
     if settings.douyin_api_token:
         api_headers["Authorization"] = f"Bearer {settings.douyin_api_token}"
-    options = {
+    base_options = {
         "headers": api_headers,
         "follow_redirects": False,
-        "timeout": time_left(settings.timeout_sec),
     }
     base = settings.douyin_api_base_url
 
     def fetch(client: httpx.Client) -> tuple[int, dict]:
         deadline = monotonic() + time_left(settings.timeout_sec)
-        response = client.get(
+
+        def get_json(url: str, *, params: dict | None = None, timeout: float | None = None) -> tuple[int, dict | None]:
+            req_timeout = time_left(settings.timeout_sec) if timeout is None else time_left(timeout)
+            response = client.get(url, params=params, timeout=req_timeout, **base_options)
+            if response.status_code not in {200, 202}:
+                return response.status_code, None
+            return response.status_code, record(response.json())
+
+        status, payload = retry_transient(lambda: get_json(
             f"{base}/api/v1/douyin/video",
             params={"aweme_id": post_id, "include_raw": "true", "wait": min(10, settings.timeout_sec / 2)},
-            **options,
-        )
-        if response.status_code in {404, 405}:
-            response = client.get(
-                f"{base}/api/hybrid/video_data", params={"url": target, "minimal": "false"}, **options,
-            )
-        if response.status_code == 202:
-            task = record(response.json())
+        ))
+        if status in {404, 405}:
+            status, payload = retry_transient(lambda: get_json(
+                f"{base}/api/hybrid/video_data", params={"url": target, "minimal": "false"},
+            ))
+        if status == 202:
+            task = record(payload)
             task_id = text(task.get("task_id"))
             if not task_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
                 return 202, {}
             while (remaining := deadline - monotonic()) > 0:
-                response = client.get(f"{base}/api/v1/tasks/{task_id}", **(options | {"timeout": time_left(remaining)}))
-                if response.status_code != 200:
-                    return response.status_code, {}
-                task = record(record(response.json()).get("data"))
+                poll_status, poll_payload = retry_transient(lambda: get_json(
+                    f"{base}/api/v1/tasks/{task_id}", timeout=max(0.001, deadline - monotonic()),
+                ))
+                if poll_status != 200:
+                    return poll_status, {}
+                task = record(record(poll_payload).get("data"))
                 if task.get("state") == "done":
                     return 200, unpack(record(task.get("data")))
                 if task.get("state") not in {"queued", "running"}:
@@ -210,9 +355,9 @@ def _api_post(
                     return {"NOT_FOUND": 404, "RATE_LIMITED": 429, "LOGIN_REQUIRED": 403}.get(code, 502), {}
                 sleep(min(0.25, max(0, deadline - monotonic())))
             return 202, {}
-        if response.status_code != 200:
-            return response.status_code, {}
-        payload = record(response.json())
+        if status != 200:
+            return status, {}
+        payload = record(payload)
         return integer(payload.get("code")) or 200, unpack(record(payload.get("data")))
 
     def unpack(data: dict) -> dict:
@@ -224,6 +369,21 @@ def _api_post(
     verify = {"verify": system_ssl_context()} if settings.use_system_certs else {}
     with httpx.Client(trust_env=False, **verify) as client:
         return fetch(client)
+
+
+def _has_incomplete_compressed_stream(response: httpx.Response) -> bool:
+    pending = [getattr(response, "_decoder", None)]
+    while pending:
+        decoder = pending.pop()
+        if decoder is None:
+            continue
+        children = getattr(decoder, "children", None)
+        if children:
+            pending.extend(children)
+        decompressor = getattr(decoder, "decompressor", None)
+        if decompressor is not None and getattr(decompressor, "eof", True) is False:
+            return True
+    return False
 
 
 def _mobile_page(
@@ -246,12 +406,27 @@ def _mobile_page(
     ) as response:
         if response.status_code != 200:
             return response.status_code, ""
+        expected_length = None
+        encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+        if encoding in {"", "identity"}:
+            raw_len = response.headers.get("Content-Length")
+            if raw_len is not None:
+                try:
+                    parsed_len = int(raw_len.strip())
+                    if parsed_len >= 0:
+                        expected_length = parsed_len
+                except ValueError:
+                    pass
         body = bytearray()
         for chunk in response.iter_bytes(chunk_size=64 * 1024):
             time_left()
             body.extend(chunk)
             if len(body) > 4 * 1024 * 1024:
                 raise ValueError("The mobile share page exceeded the response size limit.")
+        if expected_length is not None and len(body) < expected_length:
+            raise http.client.IncompleteRead(bytes(body), expected_length - len(body))
+        if _has_incomplete_compressed_stream(response):
+            raise httpx.DecodingError("Truncated compressed response stream.")
         return response.status_code, body.decode(response.encoding or "utf-8", errors="replace")
 
 
@@ -292,6 +467,15 @@ def resolve_douyin(
         return error(exc.code, exc.message, exc.hint)
 
     def attempt(cookie: Path | None) -> ResolveResult:
+        def fetch_mobile() -> tuple[int, str, dict, bool]:
+            status, html = _mobile_page(
+                kind, post_id, settings, http_client, resolver, cookie is not None
+            )
+            if status != 200:
+                return status, html, {}, False
+            parsed_post, is_not_found = _parse_mobile_post(html)
+            return status, html, parsed_post, is_not_found
+
         try:
             if settings.douyin_api_base_url and cookie is None:
                 status, post = _api_post(canonical_url, post_id, settings, http_client)
@@ -304,22 +488,20 @@ def resolve_douyin(
                 if status != 200 or not post:
                     return error("upstream_error", f"The configured Douyin API returned HTTP {status} without usable post data.")
             else:
-                status, html = retry_transient(lambda: _mobile_page(
-                    kind, post_id, settings, http_client, resolver, cookie is not None))
-                if status in {404, 410}:
+                status, html, post, not_found = retry_transient(fetch_mobile)
+                if status in {404, 410} or not_found:
                     return error("not_found", "The Douyin mobile share page could not find the post.")
                 if status == 429:
                     return error("rate_limited", "The Douyin mobile share page is rate limiting requests.")
                 if status >= 400 and status not in {401, 403}:
                     return error("upstream_error", f"The Douyin mobile share page returned HTTP {status}.")
-                post = _mobile_post(html)
                 if not post:
                     if re.search(r"captcha|访问频繁|安全验证|人机验证", html, re.IGNORECASE):
                         return error("rate_limited", "The Douyin mobile share page presented a rate limit or challenge.")
                     return error("auth_required", "The Douyin mobile share page did not expose public post data.")
         except UrlGuardError as exc:
             return error(exc.code, exc.message, exc.hint)
-        except (httpx.HTTPError, OSError) as exc:
+        except (httpx.HTTPError, http.client.HTTPException, OSError, zlib.error, EOFError) as exc:
             err = classify_network_error(exc, label="Douyin", trust_env_proxy=settings.trust_env_proxy,
                                          use_system_certs=settings.use_system_certs)
             return error(err.code, err.message, err.hint)
@@ -354,6 +536,6 @@ def download_douyin_video(post: ResolveResult, directory: Path, settings: Settin
                 trust_env_proxy=settings.trust_env_proxy, use_system_certs=settings.use_system_certs,
                 proxy_url=settings.proxy_for("douyin"),
             )
-    if any(media.type == "image" for media in post.media_urls):
-        raise UrlGuardError("invalid_input", "This Douyin post is an image note rather than a video.")
+    if post.media_status == "confirmed_non_av" or any(media.type == "image" for media in post.media_urls):
+        raise UrlGuardError("invalid_input", "This Douyin post is a text/image note rather than a video.")
     raise UrlGuardError("not_found", "The Douyin post has no video stream.")

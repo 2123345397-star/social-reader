@@ -1210,3 +1210,74 @@ def test_sync_analysis_keeps_muxed_selection(monkeypatch):
     keyframes._remote_media(result, Settings(), False, None, None, None, "video", lambda p: result)
     options = download.call_args.args[2]
     assert options["format"] == keyframes.MUXED_FORMAT and "_compare_height" not in options
+
+
+def test_read_x_article_with_card_succeeds_and_i_article_404_skips_ytdlp(monkeypatch, capsys):
+    article_payload = {
+        "code": 200,
+        "tweet": {
+            "id": "555",
+            "text": "",
+            "raw_text": {"text": "https://t.co/stublink"},
+            "author": {"screen_name": "writer"},
+            "card": {"name": "summary"},
+            "article": {
+                "title": "Long Essay",
+                "content": {
+                    "blocks": [
+                        {"type": "unstyled", "text": "Paragraph one."},
+                        {"type": "atomic", "text": " ", "entityRanges": [{"key": 0, "length": 1, "offset": 0}]},
+                    ],
+                    "entityMap": [
+                        {"key": "0", "value": {"type": "MARKDOWN", "data": {"markdown": "```bash\necho ok\n```"}}},
+                    ],
+                },
+            },
+        },
+    }
+    post = x.resolve_x("https://x.com/writer/article/555", fetch_json=lambda *a: (200, article_payload))
+    assert post.ok and post.media_status == "confirmed_non_av"
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: post)
+    speech, frames = Mock(return_value=TranscriptResult(platform="x")), Mock(return_value=KeyframeResult())
+    monkeypatch.setattr(cli, "get_transcript", speech)
+    monkeypatch.setattr(cli, "extract_keyframes", frames)
+    assert cli.main(["read", "https://x.com/writer/article/555"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["content_read"] is True and out["content_status"] == "text"
+    assert not speech.called and not frames.called
+
+    # /i/article/<article_id> 404 skips transcript and keyframes and surfaces hint
+    post_404 = x.resolve_x("https://x.com/i/article/2138580793262010368", fetch_json=lambda *a: (404, None))
+    monkeypatch.setattr(cli, "resolve_link", lambda *a, **kw: post_404)
+    assert cli.main(["read", "https://x.com/i/article/2138580793262010368"]) != 0
+    out_404 = json.loads(capsys.readouterr().out)
+    assert not speech.called and not frames.called
+    assert out_404["resolve"]["error"]["code"] == "not_found"
+    assert "article_id" in out_404["resolve"]["error"]["hint"]
+
+
+def test_keyframes_remote_media_x_article_confirmed_non_av_hides_ytdlp_error(monkeypatch):
+    monkeypatch.setattr(_media_cache, "_entries", {})
+    monkeypatch.setattr(_media_cache, "_lookups", {})
+    monkeypatch.setattr(
+        keyframes,
+        "_download_video",
+        Mock(side_effect=DownloadError("ERROR: Unsupported URL: https://x.com/i/article/2046967448843210752")),
+    )
+    article_payload = {
+        "code": 200,
+        "tweet": {
+            "id": "2047002598415221208",
+            "author": {"screen_name": "ajgodinho"},
+            "article": {"title": "Article", "content": {"blocks": [{"text": "Body."}]}},
+        },
+    }
+    res = KeyframeResult(ok=False, platform="x", canonical_url="https://x.com/ajgodinho/article/2047002598415221208")
+    out = keyframes._remote_media(
+        res, Settings(media_cache_ttl_sec=0), False, None, None, None, "frames", lambda p: res,
+        x_fetch_json=lambda *_: (200, article_payload),
+    )
+    assert not out.ok and out.error.code == "not_found"
+    assert "no video stream" in out.error.message.lower()
+    assert "resolve_link" in (out.error.hint or "")
+

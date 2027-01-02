@@ -29,7 +29,7 @@ def _installed(*args):
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="social-reader",
-        description="Read public X/Twitter, Douyin, Bilibili, and YouTube posts, transcripts, and keyframes as JSON.",
+        description="Read public X/Twitter, Douyin, Bilibili, YouTube, and Instagram posts, transcripts, and keyframes as JSON.",
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -40,7 +40,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_resolve.add_argument("--byo-cookie", action="store_true", help="Request direct local BYO cookie access.")
 
     p_transcript = sub.add_parser("transcript", help="Read timed speech captions or run optional local ASR.")
-    p_transcript.add_argument("url_or_id", help="Video URL, share text, Bilibili BV/av ID, or prefixed ID (e.g. yt:<id>).")
+    p_transcript.add_argument("url_or_id", help="Video URL, share text, Bilibili BV/av ID, or prefixed ID (e.g. yt:<id>, ig:<shortcode>).")
     _speech_options(p_transcript)
     p_transcript.add_argument("--byo-cookie", action="store_true", help="Request direct local BYO cookie access.")
 
@@ -68,18 +68,18 @@ def _build_parser() -> argparse.ArgumentParser:
     read.add_argument("--keyframes-reserve", type=_seconds, help="Reserve seconds for visual fallback.")
     _speech_options(read)
     _frame_options(read, sheet=True)
-    p_search = sub.add_parser("search", help="Search public Douyin or X posts via login-free 3-layer discovery.")
-    p_search.add_argument("platform", choices=("douyin", "x"), help="Target platform: douyin or x.")
+    p_search = sub.add_parser("search", help="Search public Douyin, X, YouTube, or Instagram posts via login-free discovery.")
+    p_search.add_argument("platform", choices=("douyin", "x", "youtube", "instagram"), help="Target platform: douyin, x, youtube, or instagram.")
     p_search.add_argument("query", help="Search keywords or @handle.")
     p_search.add_argument("--limit", type=int, default=10, help="Maximum number of hits (1-25, default 10).")
     p_search.add_argument("--resolve", action="store_true", help="Resolve each hit's metadata via social-reader adapters.")
-    p_search.add_argument("--provider", choices=("auto", "searxng", "ddg", "bing", "api", "sidecar"), default="auto", help="Search provider (default auto).")
+    p_search.add_argument("--provider", choices=("auto", "youtube", "searxng", "bing", "ddg", "api", "sidecar"), default="auto", help="Search provider (default auto).")
     p_search.add_argument("--expand-sug", action="store_true", help="Enable lightweight unauthenticated Douyin suggest query expansion.")
     p_search.add_argument("--video-only", action="store_true", help="Filter/prioritize video hits (alias for --media-type video).")
     p_search.add_argument("--media-type", choices=("any", "video", "image", "text"), default="any", help="Filter search hits by media type (default any).")
 
     doctor = sub.add_parser("doctor", help="Check local tools and sanitized cloud settings.")
-    doctor.add_argument("--test-search", action="store_true", help="Probe DDG, Bing and configured search providers.")
+    doctor.add_argument("--test-search", action="store_true", help="Probe YouTube, Bing, DDG and configured search providers.")
     for command in (p_resolve, p_transcript, p_frames, p_audio, read, p_search, doctor):
         command.add_argument("--cloud", action="store_true", help="Trust environment proxies and system CAs.")
         command.add_argument("--allow-fake-ip", action="store_true", help="Trust Fake-IP DNS in 198.18.0.0/15.")
@@ -167,13 +167,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _probe_search(name, settings):
-    from .search.providers import search_api, search_searxng, search_sidecar, search_ddg_html, search_bing_public
+    from .search.providers import (
+        search_api,
+        search_bing_public,
+        search_ddg_html,
+        search_searxng,
+        search_sidecar,
+        search_youtube_public,
+    )
     from .search import normalize_hit
     from .url_guard import UrlGuardError
 
     def probe():
         if name.startswith("sidecar:"):
             return search_sidecar(name.split(":")[1], "test", 1, settings)
+        if name == "youtube":
+            return search_youtube_public("test", 1, settings)
         provider = {"ddg": search_ddg_html, "bing": search_bing_public, "searxng": search_searxng}.get(name, search_api)
         return provider("site:x.com test", 1, settings)
 
@@ -185,7 +194,7 @@ def _probe_search(name, settings):
         code = exc.code
     except Exception:
         code = "upstream_error"
-    platform = "douyin" if name == "sidecar:douyin" else "x"
+    platform = "douyin" if name == "sidecar:douyin" else ("youtube" if name == "youtube" else "x")
     return dict(platform=platform, normalized_hits=None if code else sum(
                     normalize_hit(hit, platform) is not None for hit in hits),
                 configured=True, tested=True, ok=code is None, latency_ms=round((perf_counter() - started) * 1000),
@@ -242,8 +251,11 @@ def _doctor(settings, test_search=False):
         "provider_order": {
             "douyin": _search_provider_chain("auto", "douyin", settings),
             "x": _search_provider_chain("auto", "x", settings),
+            "youtube": _search_provider_chain("auto", "youtube", settings),
+            "instagram": _search_provider_chain("auto", "instagram", settings),
         },
         "providers": {
+            "youtube": {"configured": True, "public_native": True, "last_status": last_search.get("youtube")},
             "sidecar": {
                 "configured": bool(settings.douyin_api_base_url or settings.x_search_api_url),
                 "douyin_configured": bool(settings.douyin_api_base_url),
@@ -259,20 +271,22 @@ def _doctor(settings, test_search=False):
                 "provider": settings.search_api_provider if settings.search_api_key else None,
                 "last_status": last_search.get("api"),
             },
-            "ddg": {"configured": True, "public_fallback": True, "last_status": last_search.get("ddg")},
             "bing": {"configured": True, "public_fallback": True, "last_status": last_search.get("bing")},
+            "ddg": {"configured": True, "public_fallback": True, "last_status": last_search.get("ddg")},
         },
         "douyin_sug_note": (
             "Unauthenticated Douyin --expand-sug often returns empty suggestions from cloud IPs; main search continues normally."
         ),
         "recommendation": (
             None if configured_search else
-            "Only public ddg/bing fallbacks are active (often challenged in cloud VMs). "
+            "Only public bing/ddg fallbacks (plus native YouTube search) are active (DDG is often challenged in cloud VMs). "
             "Configure SOCIAL_READER_SEARXNG_URL or SOCIAL_READER_SEARCH_API_KEY for reliable cloud search."
         ),
     }
     if test_search:
-        search_info["probes"] = {name: _probe_search(name, settings) for name in [*configured_search, "ddg", "bing"]}
+        search_info["probes"] = {
+            name: _probe_search(name, settings) for name in [*configured_search, "youtube", "bing", "ddg"]
+        }
     return dict(ok=True, version=__version__, python=sys.version.split()[0], **tools, asr=packages, network=network, search=search_info)
 
 

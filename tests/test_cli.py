@@ -118,5 +118,41 @@ assert not {"yt_dlp", "youtube_transcript_api", "social_reader.audio", "social_r
 if sys.argv[1] == "--version":
     assert "pydantic" not in sys.modules and "httpx" not in sys.modules
 """
-    for args in (["--version"], ["read", "--help"], ["resolve", "https://example.com/unsupported"]):
+    for args in (["--version"], ["read", "--help"], ["search", "--help"], ["resolve", "https://example.com/unsupported"]):
         subprocess.run([sys.executable, "-c", script, *args], check=True, timeout=20)
+
+
+def test_cli_search_youtube_and_instagram(monkeypatch, capsys):
+    from social_reader.schemas import SearchHit, SearchResult
+
+    seen: list[tuple[str, str, str]] = []
+
+    def fake_search(platform, query, **kwargs):
+        seen.append((platform, query, kwargs["provider"]))
+        return SearchResult(
+            platform=platform,
+            query=query,
+            provider_used="youtube" if platform == "youtube" else "bing",
+            hits=[
+                SearchHit(
+                    url="https://www.youtube.com/watch?v=dQw4w9WgXcQ" if platform == "youtube" else "https://www.instagram.com/reel/CmXl7Usr6ww/",
+                    canonical_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ" if platform == "youtube" else "https://www.instagram.com/reel/CmXl7Usr6ww/",
+                    video_id="dQw4w9WgXcQ" if platform == "youtube" else "CmXl7Usr6ww",
+                    channel="DemoChannel" if platform == "youtube" else None,
+                    duration_text="03:33" if platform == "youtube" else None,
+                    source="youtube" if platform == "youtube" else "bing",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(cli, "search_social", fake_search)
+    assert cli.main(["search", "youtube", "demo", "--provider", "youtube", "--lean"]) == 0
+    yt_out = json.loads(capsys.readouterr().out)
+    assert yt_out["ok"] is True and yt_out["platform"] == "youtube"
+    assert yt_out["hits"][0]["channel"] == "DemoChannel" and yt_out["hits"][0]["duration_text"] == "03:33"
+
+    assert cli.main(["search", "instagram", "coffee", "--media-type", "video"]) == 0
+    ig_out = json.loads(capsys.readouterr().out)
+    assert ig_out["ok"] is True and ig_out["platform"] == "instagram" and ig_out["hits"][0]["video_id"] == "CmXl7Usr6ww"
+    assert seen == [("youtube", "demo", "youtube"), ("instagram", "coffee", "auto")]
+
