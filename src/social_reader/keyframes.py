@@ -5,6 +5,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -18,7 +19,8 @@ from .adapters._fields import integer, number
 from .adapters._ytdlp import access_error, options
 from .adapters.bilibili import retry_bv
 from .adapters.douyin import download_douyin_video, resolve_douyin
-from .adapters.x import API as X_API, STATUS_PATH as X_STATUS_PATH, download_x_video, resolve_x
+from .adapters.instagram import download_instagram_video, resolve_instagram
+from .adapters.x import API as X_API, STATUS_PATH as X_STATUS_PATH, download_x_video, parse_x_post_path, resolve_x
 from .config import Settings
 from .cookies import with_cookie_access
 from .ocr import read_frames
@@ -214,14 +216,47 @@ def _remote_media(result, settings, use_cookie, client, resolver, downloader, ki
                             and error.code not in {"tls_error", "rate_limited"}):
                         cache_on = client is None and resolver is None and x_fetch_json is None
                         x_cached = False
-                        if cache_on and (m := X_STATUS_PATH.fullmatch(url.split("x.com", 1)[-1] if "x.com" in url else "")):
-                            tid = m.group("id")
+                        if cache_on and (parsed := parse_x_post_path(urlsplit(url).path)):
+                            tid = parsed[1]
                             x_cached = has_cached_lookup("post", f"{X_API}/status/{tid}", settings, "x")
                         with measure(result, "resolve_ms", emit_progress=not x_cached):
                             post = resolve_x(url, settings=settings, fetch_json=x_fetch_json,
                                              cache_enabled=client is None and resolver is None)
                         if post.ok and any(m.type == "video" for m in post.media_urls):
                             return direct(post, download_x_video)
+                        if post.ok and post.media_status == "confirmed_non_av":
+                            result.error = ErrorInfo(
+                                code="no_transcript" if (asr_download or kind == "audio") else "not_found",
+                                message="This X post/article has no video stream.",
+                                hint="Use resolve_link / social-reader read to read its text and images.",
+                            )
+                            return None
+                        if not post.ok and post.error and post.error.code == "not_found" and "/article/" in (post.canonical_url or url):
+                            result.error = post.error
+                            return None
+                    if platform == "instagram" and downloader is None and error.code not in {"tls_error", "too_large"}:
+                        ig_cached = (cookie is None and client is None and resolver is None
+                                     and has_cached_lookup("post", url, settings, "instagram"))
+                        with measure(result, "resolve_ms", emit_progress=not ig_cached):
+                            post = resolve_instagram(
+                                url, settings=settings, http_client=client, resolver=resolver,
+                                use_byo_cookie=cookie is not None,
+                            )
+                        if post.ok and any(m.type == "video" for m in post.media_urls):
+                            return direct(post, download_instagram_video)
+                        if post.ok and post.media_status == "confirmed_non_av":
+                            raise UrlGuardError(
+                                "invalid_input",
+                                "This Instagram post is an image post with no video stream.",
+                                "Use resolve_link to inspect the image URLs directly.",
+                            )
+                        if not post.ok and post.error and post.error.code in {"not_found", "invalid_input"}:
+                            result.error = post.error
+                            return None
+                        if (error.code != "invalid_input" and not post.ok and post.error
+                                and post.error.code in {"auth_required", "rate_limited"}):
+                            result.error = post.error
+                            return None
                     result.error = error
                     return None
 

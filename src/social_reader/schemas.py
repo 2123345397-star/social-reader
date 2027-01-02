@@ -7,10 +7,10 @@ _URL_RE = re.compile(r"https?://\S+", re.I)
 _TAG_OR_MENTION_RE = re.compile(r"^(?:[@#][\w.-]+|\s)+$")
 _WORD_OR_CJK_RE = re.compile(r"[A-Za-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
-Platform = Literal["douyin", "x", "bilibili", "youtube", "unknown"]
+Platform = Literal["douyin", "x", "bilibili", "youtube", "instagram", "unknown"]
 KeyframePlatform = Platform | Literal["local"]
-SearchPlatform = Literal["douyin", "x"]
-SearchProvider = Literal["auto", "searxng", "api", "ddg", "bing", "sidecar"]
+SearchPlatform = Literal["douyin", "x", "youtube", "instagram"]
+SearchProvider = Literal["auto", "youtube", "searxng", "api", "bing", "ddg", "sidecar"]
 SearchMediaType = Literal["any", "video", "image", "text"]
 SearchStatus = Literal["ok", "partial_success", "no_results", "no_upstream_coverage", "provider_blocked", "invalid_input", "timeout"]
 ErrorCode = Literal[
@@ -280,6 +280,10 @@ class SearchHit(_Model):
     video_id: str | None = None
     title: str | None = None
     snippet: str | None = None
+    channel: str | None = None
+    duration_text: str | None = None
+    view_count_text: str | None = None
+    published_text: str | None = None
     source: str
     applied_query: str | None = None
     relevance: Literal["high", "medium", "low", "unverified"] = "unverified"

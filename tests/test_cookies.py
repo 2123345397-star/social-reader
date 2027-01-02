@@ -29,7 +29,8 @@ def row(domain, *, path="/", secure="TRUE", expires="0", name=NAME, value=SECRET
 def cookie_file(tmp_path):
     path = tmp_path / "example.cookies"
     path.write_text(HEADER + row(".youtube.com") + row(".bilibili.com") + row(".iesdouyin.com")
-                    + row(".x.com") + row(".fxtwitter.com"), encoding="utf-8")
+                    + row(".x.com") + row(".fxtwitter.com")
+                    + row(".instagram.com") + row(".instagr.am") + row(".cdninstagram.com"), encoding="utf-8")
     return path
 
 
@@ -49,10 +50,22 @@ def test_netscape_domain_secure_path_and_expiration(cookie_file):
 @pytest.mark.parametrize(("platform", "url"), [
     ("youtube", BILI), ("bilibili", YOUTUBE), ("x", "https://api.fxtwitter.com/status/1"),
     ("douyin", "https://operator.example/api/v1/douyin/video"),
+    ("instagram", "https://instagr.am/p/ABC12345/"),
+    ("instagram", "https://scontent.cdninstagram.com/v/t51.2885-15/photo.jpg"),
+    ("instagram", "https://scontent-nrt1-1.xx.fbcdn.net/v/video.mp4"),
+    ("instagram", "https://www.instagram.com.evil.example/p/ABC12345/"),
 ])
 def test_cross_platform_and_third_party_domains(cookie_file, platform, url):
     config = Settings(**{f"{platform}_cookies_file": str(cookie_file)})
     assert cookie_header_for(url, platform, config) is None
+
+
+def test_instagram_cookie_sent_only_to_instagram_com(cookie_file):
+    config = Settings(instagram_cookies_file=str(cookie_file))
+    assert cookie_header_for("https://www.instagram.com/api/v1/media/123/info/", "instagram", config) == f"{NAME}={SECRET}"
+    assert cookie_header_for("https://instagram.com/p/ABC12345/", "instagram", config) == f"{NAME}={SECRET}"
+    assert cookie_header_for("https://instagr.am/p/ABC12345/", "instagram", config) is None
+    assert cookie_header_for("https://scontent.cdninstagram.com/media.jpg", "instagram", config) is None
 
 
 @pytest.mark.parametrize("kind", ["missing", "directory", "oversize", "malformed"])

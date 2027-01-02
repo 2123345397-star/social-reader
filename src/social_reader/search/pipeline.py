@@ -4,9 +4,9 @@ from collections.abc import Callable
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError, wait
 from contextvars import copy_context
 from threading import BoundedSemaphore, Event, Lock, Thread
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -16,8 +16,7 @@ from ..adapters.douyin import POST_ID as DOUYIN_POST_ID
 from ..adapters.douyin import _canonical as douyin_canonical
 from ..adapters.douyin import _post_parts as douyin_post_parts
 from ..adapters.douyin import resolve_douyin
-from ..adapters.x import STATUS_PATH as X_STATUS_PATH
-from ..adapters.x import resolve_x
+from ..adapters.x import STATUS_PATH as X_STATUS_PATH, parse_x_post_path, resolve_x
 from ..config import Settings
 from ..schemas import (
     ErrorCode,
@@ -35,17 +34,31 @@ from .providers import (
     RawHit,
     fetch_douyin_sug,
     search_api,
+    search_bing_news_rss,
     search_bing_public,
     search_ddg_html,
     search_searxng,
     search_sidecar,
+    search_youtube_public,
 )
 
 DOUYIN_SEARCH_DOMAINS = ("douyin.com", "v.douyin.com", "iesdouyin.com")
 X_SEARCH_DOMAINS = ("x.com", "twitter.com")
+YOUTUBE_SEARCH_DOMAINS = ("youtube.com", "youtu.be")
+INSTAGRAM_SEARCH_DOMAINS = ("instagram.com", "instagr.am")
+_YOUTUBE_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com")
+_YOUTUBE_VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+_INSTAGRAM_RESERVED_USERS = frozenset({
+    "accounts", "explore", "share", "stories", "api", "graphql",
+    "static", "oembed", "direct", "reels", "reel", "p", "tv",
+})
+_INSTAGRAM_POST_PATH_RE = re.compile(
+    r"^/(?:(?P<user>[A-Za-z0-9._]{1,30})/)?(?P<kind>p|reel|reels|tv)/(?P<id>[A-Za-z0-9_-]{5,40})(?:/.*)?$",
+    re.I,
+)
 _AT_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_]{1,30})(?![A-Za-z0-9_])")
 _LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}")
 _X_VIDEO_PATH_RE = re.compile(r"/status(?:es)?/[0-9]+/video/[0-9]+/?$", re.I)
 _X_PHOTO_PATH_RE = re.compile(r"/status(?:es)?/[0-9]+/photo/[0-9]+/?$", re.I)
 _QUERY_STOPWORDS = frozenset({"the", "and", "for", "with", "from", "site", "status", "http", "https", "www", "com"})
@@ -57,9 +70,29 @@ _WEAK_GENRE_TOKENS = frozenset({
     "视频", "短视频", "图文", "笔记", "教程", "攻略", "合集", "实拍", "评测", "测评", "分享", "推荐", "直播", "官方",
 })
 _WEB_PROVIDERS = frozenset({"ddg", "bing", "searxng", "api"})
+_EXACT_REASONS = frozenset({"exact_query_match", "handle_match"})
+_DDG_COOLDOWN_SEC = 60.0
 
 _status_lock = Lock()
 _provider_last_status: dict[str, dict[str, Any]] = {}
+_ddg_cooldown_until: float = 0.0
+
+
+def _ddg_in_cooldown() -> bool:
+    with _status_lock:
+        return monotonic() < _ddg_cooldown_until
+
+
+def _trip_ddg_cooldown() -> None:
+    global _ddg_cooldown_until
+    with _status_lock:
+        _ddg_cooldown_until = monotonic() + _DDG_COOLDOWN_SEC
+
+
+def _reset_ddg_cooldown() -> None:
+    global _ddg_cooldown_until
+    with _status_lock:
+        _ddg_cooldown_until = 0.0
 
 
 def _record_provider_status(provider: str, attempt: ProviderAttempt) -> None:
@@ -139,9 +172,9 @@ def _extract_query_tokens(query: str) -> list[str]:
 
 
 def _match_handle_exact(handle: str, url_part: str, text_haystack: str) -> bool:
-    """Match an exact X/Twitter @handle in URL author path or standalone mention/token."""
+    """Match an exact @handle in URL author path or standalone mention/token."""
     esc = re.escape(handle)
-    if re.search(rf"/{esc}/status(?:es)?/", url_part):
+    if re.search(rf"/{esc}/(?:status(?:es)?|article|p|reel|reels|tv)/", url_part):
         return True
     if re.search(rf"(?<![a-z0-9_])@{esc}(?![a-z0-9_])", text_haystack):
         return True
@@ -209,8 +242,9 @@ def _assess_relevance(
     original_query: str,
     applied_query: str | None = None,
 ) -> tuple[str, str]:
-    text_parts = [part for part in (hit.title, hit.snippet) if part and part.strip()]
-    return _assess_relevance_text(text_parts, hit.canonical_url or "", original_query, applied_query)
+    text_parts = [part for part in (hit.title, hit.snippet, hit.channel) if part and part.strip()]
+    url_parts = [u for u in dict.fromkeys((hit.canonical_url or "", hit.url or "")) if u]
+    return _assess_relevance_text(text_parts, " ".join(url_parts), original_query, applied_query)
 
 
 def _assess_post_resolve_relevance(
@@ -254,6 +288,10 @@ def _infer_url_media_type(url: str, platform: SearchPlatform, kind: str | None =
         if _X_PHOTO_PATH_RE.search(path):
             return "image"
         return "unverified"
+    if platform == "youtube":
+        return "video"
+    if platform == "instagram":
+        return "video" if kind in ("reel", "reels", "tv") else "unverified"
     return "unverified"
 
 
@@ -265,12 +303,35 @@ def _resolved_media_type(res: ResolveResult) -> str:
     return "text"
 
 
+def _parse_youtube_id(host: str, path: str, query: str) -> str | None:
+    clean_path = path.removesuffix("/")
+    if host in ("youtu.be", "www.youtu.be"):
+        video_id = clean_path.removeprefix("/") if clean_path.startswith("/") else ""
+    elif host in _YOUTUBE_HOSTS and clean_path == "/watch":
+        values = parse_qs(query, keep_blank_values=True).get("v", [])
+        video_id = values[0] if len(values) == 1 else ""
+    elif host in _YOUTUBE_HOSTS:
+        match = re.fullmatch(r"/(?:shorts|live|embed)/([^/]+)", clean_path)
+        video_id = match[1] if match else ""
+    else:
+        return None
+    return video_id if _YOUTUBE_VIDEO_ID_RE.fullmatch(video_id) else None
+
+
 def _normalize_hit_with_reason(raw: RawHit, platform: SearchPlatform) -> tuple[SearchHit | None, str | None]:
     """Validate allowlisted platform URL, strip tracking params, and return (SearchHit, rejection_reason)."""
     url = (raw.url or "").strip()
     if not url:
         return None, "invalid_url"
-    allowed = DOUYIN_SEARCH_DOMAINS if platform == "douyin" else X_SEARCH_DOMAINS
+    allowed_map: dict[str, tuple[str, ...]] = {
+        "douyin": DOUYIN_SEARCH_DOMAINS,
+        "x": X_SEARCH_DOMAINS,
+        "youtube": YOUTUBE_SEARCH_DOMAINS,
+        "instagram": INSTAGRAM_SEARCH_DOMAINS,
+    }
+    allowed = allowed_map.get(platform)
+    if allowed is None:
+        return None, "wrong_platform"
     try:
         validate_url(url, resolve_dns=False, domains=allowed)
     except UrlGuardError as exc:
@@ -279,6 +340,12 @@ def _normalize_hit_with_reason(raw: RawHit, platform: SearchPlatform) -> tuple[S
         return None, "invalid_url"
     parts = urlsplit(url)
     host = (parts.hostname or "").removesuffix(".").lower()
+    meta_kwargs = dict(
+        channel=raw.channel,
+        duration_text=raw.duration_text,
+        view_count_text=raw.view_count_text,
+        published_text=raw.published_text,
+    )
     if platform == "douyin":
         if not any(matches_domain(host, d) for d in DOUYIN_SEARCH_DOMAINS):
             return None, "wrong_platform"
@@ -291,7 +358,7 @@ def _normalize_hit_with_reason(raw: RawHit, platform: SearchPlatform) -> tuple[S
                 SearchHit(
                     url=url, canonical_url=canonical, video_id=None,
                     title=raw.title, snippet=raw.snippet, source=raw.source,
-                    media_type="unverified", media_verified=False,
+                    media_type="unverified", media_verified=False, **meta_kwargs,
                 ),
                 None,
             )
@@ -305,7 +372,7 @@ def _normalize_hit_with_reason(raw: RawHit, platform: SearchPlatform) -> tuple[S
             SearchHit(
                 url=url, canonical_url=douyin_canonical(kind, video_id), video_id=video_id,
                 title=raw.title, snippet=raw.snippet, source=raw.source,
-                media_type=_infer_url_media_type(url, "douyin", kind), media_verified=False,
+                media_type=_infer_url_media_type(url, "douyin", kind), media_verified=False, **meta_kwargs,
             ),
             None,
         )
@@ -313,20 +380,64 @@ def _normalize_hit_with_reason(raw: RawHit, platform: SearchPlatform) -> tuple[S
     if platform == "x":
         if not any(matches_domain(host, d) for d in X_SEARCH_DOMAINS):
             return None, "wrong_platform"
-        match = X_STATUS_PATH.fullmatch(parts.path)
-        if match is None:
+        parsed = parse_x_post_path(parts.path)
+        if parsed is None:
             return None, "unsupported_path"
-        handle, tweet_id = match.group("handle", "id")
-        handle = handle if handle and handle.lower() != "i" else None
+        handle, tweet_id, is_article_path = parsed
+        if is_article_path and handle is None:
+            return None, "unsupported_path"
         canonical = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
+        media_type = "text" if is_article_path else _infer_url_media_type(url, "x")
         return (
             SearchHit(
                 url=url, canonical_url=canonical, video_id=tweet_id,
                 title=raw.title, snippet=raw.snippet, source=raw.source,
-                media_type=_infer_url_media_type(url, "x"), media_verified=False,
+                media_type=media_type, media_verified=False, **meta_kwargs,
             ),
             None,
         )
+
+    if platform == "youtube":
+        if not any(matches_domain(host, d) for d in YOUTUBE_SEARCH_DOMAINS):
+            return None, "wrong_platform"
+        vid = _parse_youtube_id(host, parts.path, parts.query)
+        if vid is None:
+            return None, "unsupported_path"
+        return (
+            SearchHit(
+                url=url, canonical_url=f"https://www.youtube.com/watch?v={vid}", video_id=vid,
+                title=raw.title, snippet=raw.snippet, source=raw.source,
+                media_type="video", media_verified=False, **meta_kwargs,
+            ),
+            None,
+        )
+
+    if platform == "instagram":
+        if not any(matches_domain(host, d) for d in INSTAGRAM_SEARCH_DOMAINS):
+            return None, "wrong_platform"
+        if parts.path.lower().startswith("/reels/audio/"):
+            return None, "unsupported_path"
+        m = _INSTAGRAM_POST_PATH_RE.match(parts.path)
+        if m is None:
+            return None, "unsupported_path"
+        user = m.group("user")
+        if user and user.lower() in _INSTAGRAM_RESERVED_USERS:
+            return None, "unsupported_path"
+        kind = m.group("kind").lower()
+        shortcode = m.group("id")
+        if kind == "reels" and shortcode.lower() == "audio":
+            return None, "unsupported_path"
+        norm_kind = "reel" if kind in ("reel", "reels") else kind
+        canonical = f"https://www.instagram.com/{norm_kind}/{shortcode}/"
+        return (
+            SearchHit(
+                url=url, canonical_url=canonical, video_id=shortcode,
+                title=raw.title, snippet=raw.snippet, source=raw.source,
+                media_type=_infer_url_media_type(url, "instagram", norm_kind), media_verified=False, **meta_kwargs,
+            ),
+            None,
+        )
+
     return None, "wrong_platform"
 
 
@@ -334,6 +445,16 @@ def normalize_hit(raw: RawHit, platform: SearchPlatform) -> SearchHit | None:
     """Validate allowlisted platform URL, strip tracking params, and extract canonical URL + ID."""
     hit, _ = _normalize_hit_with_reason(raw, platform)
     return hit
+
+
+def _bing_news_x_query(query: str) -> str:
+    q = query.strip()
+    m = _AT_HANDLE_RE.match(q)
+    if m and q.startswith("@"):
+        handle = m.group(1)
+        rest = q[m.end():].strip()
+        return f"site:x.com/{handle}/status {rest}".strip() if rest else f"site:x.com/{handle}/status"
+    return f"site:x.com {q}"
 
 
 def _build_queries(platform: SearchPlatform, query: str, media_type: SearchMediaType = "any") -> list[str]:
@@ -346,6 +467,21 @@ def _build_queries(platform: SearchPlatform, query: str, media_type: SearchMedia
         if media_type != "video":
             qs.append(f"site:douyin.com/note {q}")
         return [*qs, f"site:douyin.com {q}"]
+    if platform == "youtube":
+        return [
+            f"site:youtube.com/watch {q}",
+            f"site:youtube.com {q}",
+        ]
+    if platform == "instagram":
+        m = _AT_HANDLE_RE.match(q)
+        if m and q.startswith("@"):
+            handle = m.group(1)
+            rest = q[m.end():].strip()
+            primary = f"site:instagram.com/{handle}/ {rest}".strip()
+            return [primary, f"site:instagram.com/reel {q}", f"site:instagram.com/p {q}", f"site:instagram.com {q}"]
+        if media_type == "video":
+            return [f"site:instagram.com/reel {q}", f"site:instagram.com/p {q}", f"site:instagram.com {q}"]
+        return [f"site:instagram.com/p {q}", f"site:instagram.com/reel {q}", f"site:instagram.com {q}"]
     m = _AT_HANDLE_RE.match(q)
     if m and q.startswith("@"):
         handle = m.group(1)
@@ -362,7 +498,9 @@ def _provider_chain(provider: SearchProvider, platform: SearchPlatform, settings
     if provider != "auto":
         return [provider]
     chain: list[str] = []
-    if platform == "douyin" and settings.douyin_api_base_url:
+    if platform == "youtube":
+        chain.append("youtube")
+    elif platform == "douyin" and settings.douyin_api_base_url:
         chain.append("sidecar")
     elif platform == "x" and settings.x_search_api_url:
         chain.append("sidecar")
@@ -370,7 +508,7 @@ def _provider_chain(provider: SearchProvider, platform: SearchPlatform, settings
         chain.append("searxng")
     if settings.search_api_key:
         chain.append("api")
-    chain.extend(["ddg", "bing"])
+    chain.extend(["bing", "ddg"])
     return chain
 
 
@@ -415,17 +553,18 @@ def _matches_media_filter(hit: SearchHit, media_type: SearchMediaType, *, post_r
     return hit.media_type in (media_type, "unverified")
 
 
-def _sort_key_for_hit(hit: SearchHit, media_type: SearchMediaType) -> tuple[int, int]:
+def _sort_key_for_hit(hit: SearchHit, media_type: SearchMediaType) -> tuple[int, int, int]:
     rel_rank = {"high": 0, "medium": 1, "unverified": 2, "low": 3}.get(hit.relevance, 3)
+    exact_rank = 0 if hit.relevance_reason in _EXACT_REASONS else 1
     if media_type == "any":
-        return (rel_rank, 0)
+        return (rel_rank, exact_rank, 0)
     if hit.media_verified and hit.media_type == media_type:
         media_rank = 0
     elif hit.media_type == media_type:
         media_rank = 1
     else:
         media_rank = 2
-    return (media_rank, rel_rank)
+    return (media_rank, rel_rank, exact_rank)
 
 
 def _apply_future_result(
@@ -506,6 +645,14 @@ def _enrich_hits(
                     res = resolve_fn(hit.canonical_url)
                 elif platform == "douyin":
                     res = resolve_douyin(hit.canonical_url, settings=settings, http_client=http_client, resolver=resolver)
+                elif platform == "youtube":
+                    from ..adapters.youtube import resolve_youtube
+
+                    res = resolve_youtube(hit.canonical_url, settings=settings)
+                elif platform == "instagram":
+                    from ..adapters.instagram import resolve_instagram
+
+                    res = resolve_instagram(hit.canonical_url, settings=settings, http_client=http_client, resolver=resolver)
                 else:
                     res = resolve_x(hit.canonical_url, settings=settings)
             if not fut.done():
@@ -600,8 +747,17 @@ def search_social(
         original_query=cleaned_query or None,
         media_type_filter=media_type,
     )
-    if platform not in ("douyin", "x"):
-        result.error = ErrorInfo(code="invalid_input", message="Search platform must be 'douyin' or 'x'.")
+    if platform not in ("douyin", "x", "youtube", "instagram"):
+        result.error = ErrorInfo(
+            code="invalid_input",
+            message="Search platform must be one of 'douyin', 'x', 'youtube', or 'instagram'.",
+        )
+        return result
+    if provider == "youtube" and platform != "youtube":
+        result.error = ErrorInfo(
+            code="invalid_input",
+            message="Provider 'youtube' is only supported for platform='youtube'.",
+        )
         return result
     if not result.query:
         result.error = ErrorInfo(code="invalid_input", message="Provide a non-empty search query.")
@@ -614,6 +770,7 @@ def search_social(
         return result
 
     settings = settings or Settings.from_env()
+    is_live = http_client is None and provider_fn is None
     pure_search_ms = 0
 
     if resolve and media_type != "any":
@@ -635,7 +792,9 @@ def search_social(
             if warn:
                 result.warnings.append(warn)
         else:
-            result.warnings.append("Query suggest expansion (--expand-sug) is currently Douyin-only; skipped for X.")
+            result.warnings.append(
+                f"Query suggest expansion (--expand-sug) is currently Douyin-only; skipped for {platform}."
+            )
 
     def call_provider(name: str, q_str: str) -> list[RawHit]:
         nonlocal pure_search_ms
@@ -643,6 +802,8 @@ def search_social(
         try:
             if provider_fn is not None:
                 return provider_fn(name, q_str, candidate_cap)
+            if name == "youtube":
+                return search_youtube_public(q_str, candidate_cap, settings, client=http_client, resolver=resolver)
             if name == "sidecar":
                 return search_sidecar(platform, q_str, candidate_cap, settings, client=http_client, resolver=resolver)
             if name == "searxng":
@@ -707,6 +868,9 @@ def search_social(
             if prov_name == "sidecar" and rel == "low":
                 norm.relevance = "low"
                 norm.relevance_reason = "sidecar_native_match"
+            elif prov_name == "youtube" and rel == "low":
+                norm.relevance = "low"
+                norm.relevance_reason = "youtube_native_match"
             else:
                 norm.relevance = rel
                 norm.relevance_reason = reason
@@ -801,23 +965,79 @@ def search_social(
             result.error = ErrorInfo(code="timeout", stage="search", message="Search stage exceeded its time budget.")
             return result
 
+        if prov == "ddg" and provider == "auto" and is_live and _ddg_in_cooldown():
+            skip_msg = "Skipped DuckDuckGo HTML during rate-limit cooldown."
+            attempt = ProviderAttempt(provider="ddg", ok=False, error_code="rate_limited", error_message=skip_msg)
+            attempts.append(attempt)
+            _record_provider_status("ddg", attempt)
+            last_error = ErrorInfo(code="rate_limited", message=skip_msg, stage="search")
+            result.warnings.append(skip_msg)
+            continue
+
         before_search = pure_search_ms
         before_verified = len(verified_hits)
         attempt = ProviderAttempt(provider=prov)
-        prov_queries = [result.query] if prov == "sidecar" else queries
+        prov_queries = [result.query] if prov in ("sidecar", "youtube") else queries
         prov_failed = False
         prov_added = 0
         prov_candidates: list[SearchHit] = []
         target_buf = prov_candidates if resolve else hits
         target_cap = candidate_cap if resolve else limit
 
+        if prov == "bing" and platform == "x" and provider_fn is None:
+            news_q = _bing_news_x_query(result.query)
+            if not budget_exhausted and len(verified_hits) < limit and len(target_buf) < target_cap:
+                try:
+                    remaining()
+                except (TimeoutError, UrlGuardError):
+                    budget_exhausted = True
+                else:
+                    attempt.queries_run += 1
+                    t_news = perf_counter()
+                    try:
+                        news_hits = search_bing_news_rss(
+                            news_q, candidate_cap, settings, client=http_client, resolver=resolver
+                        )
+                    except TimeoutError:
+                        pure_search_ms += round((perf_counter() - t_news) * 1000)
+                        attempt.ok = False
+                        attempt.error_code = "timeout"
+                        attempt.error_message = "Provider 'bing' timed out."
+                        last_error = ErrorInfo(code="timeout", stage="search", message=attempt.error_message)
+                        if provider == "auto":
+                            result.warnings.append(attempt.error_message)
+                        prov_failed = True
+                    except UrlGuardError as exc:
+                        pure_search_ms += round((perf_counter() - t_news) * 1000)
+                        if (
+                            exc.code in {"ssrf_blocked", "timeout", "dns_error", "tls_error"}
+                            or "disallowed xml" in exc.message.lower()
+                        ):
+                            attempt.ok = False
+                            attempt.error_code = exc.code
+                            attempt.error_message = exc.message
+                            last_error = ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint, stage="search")
+                            if provider == "auto":
+                                result.warnings.append(f"Provider 'bing' failed ({exc.code}): {exc.message}")
+                            prov_failed = True
+                    else:
+                        pure_search_ms += round((perf_counter() - t_news) * 1000)
+                        attempt.queries_succeeded += 1
+                        prov_added += collect(
+                            news_hits, prov, attempt, applied_q=result.query, target_list=target_buf, cap=target_cap
+                        )
+                        if resolve and len(prov_candidates) >= limit - len(verified_hits):
+                            resolve_and_backfill(prov_candidates, prov)
+                            target_cap -= len(prov_candidates)
+                            prov_candidates.clear()
+
         plan = [(q, result.query) for q in prov_queries]
-        if expand_sug and result.expanded_queries and prov != "sidecar":
+        if expand_sug and result.expanded_queries and prov not in ("sidecar", "youtube"):
             for sq in _select_expansions(result.query, result.expanded_queries, max_count=2):
                 plan.append((_build_queries(platform, sq, media_type=media_type)[0], sq))
 
-        for idx, (q_str, applied_q) in enumerate(plan):
-            if budget_exhausted or len(verified_hits) >= limit or len(target_buf) >= target_cap:
+        for q_str, applied_q in plan:
+            if prov_failed or budget_exhausted or len(verified_hits) >= limit or len(target_buf) >= target_cap:
                 break
             if applied_q not in result.applied_queries:
                 result.applied_queries.append(applied_q)
@@ -839,6 +1059,15 @@ def search_social(
                 prov_failed = True
                 break
             except UrlGuardError as exc:
+                if prov == "ddg" and exc.code == "rate_limited" and is_live:
+                    _trip_ddg_cooldown()
+                if (
+                    prov == "bing"
+                    and prov_added > 0
+                    and exc.code not in {"ssrf_blocked", "timeout"}
+                    and "disallowed xml" not in exc.message.lower()
+                ):
+                    break
                 attempt.ok = False
                 attempt.error_code = exc.code
                 attempt.error_message = exc.message
@@ -856,8 +1085,6 @@ def search_social(
                 resolve_and_backfill(prov_candidates, prov)
                 target_cap -= len(prov_candidates)
                 prov_candidates.clear()
-            if not resolve and idx == 0 and len(target_buf) >= max(3, limit // 2):
-                break
 
         if resolve and prov_candidates:
             resolve_and_backfill(prov_candidates, prov)
@@ -878,7 +1105,7 @@ def search_social(
                 break
         elif not resolve and not prov_failed and prov_added > 0:
             has_usable = any(h.relevance != "low" for h in hits)
-            if has_usable or prov == "sidecar":
+            if has_usable or prov in ("sidecar", "youtube"):
                 break
         if budget_exhausted:
             break

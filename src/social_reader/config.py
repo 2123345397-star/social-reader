@@ -54,10 +54,12 @@ class Settings:
     x_cookies_file: str | None = None
     bilibili_cookies_file: str | None = None
     youtube_cookies_file: str | None = None
+    instagram_cookies_file: str | None = None
     douyin_proxy: str | None = None
     x_proxy: str | None = None
     bilibili_proxy: str | None = None
     youtube_proxy: str | None = None
+    instagram_proxy: str | None = None
     ffmpeg_path: str | None = None
     ffprobe_path: str | None = None
     keyframes_dir: str | None = None
@@ -131,7 +133,7 @@ class Settings:
         if not search_path.startswith("/") or any(char.isspace() or ord(char) < 32 or char in "\\?#\x7f" for char in search_path):
             raise ValueError("SOCIAL_READER_DOUYIN_SEARCH_PATH must be a valid URL path starting with '/'.")
         object.__setattr__(self, "douyin_search_path", search_path)
-        for field in ("douyin_proxy", "x_proxy", "bilibili_proxy", "youtube_proxy"):
+        for field in ("douyin_proxy", "x_proxy", "bilibili_proxy", "youtube_proxy", "instagram_proxy"):
             object.__setattr__(self, field, (getattr(self, field) or "").strip() or None)
         timeout = self.timeout_sec if math.isfinite(self.timeout_sec) else 30.0
         object.__setattr__(self, "timeout_sec", max(0.1, timeout))
@@ -142,7 +144,7 @@ class Settings:
         return self.max_download_mb * 1024 * 1024
 
     def proxy_for(self, platform: str) -> str | None:
-        if platform in {"douyin", "x", "bilibili", "youtube"}:
+        if platform in {"douyin", "x", "bilibili", "youtube", "instagram"}:
             return getattr(self, f"{platform}_proxy")
         return None
 
@@ -199,10 +201,12 @@ class Settings:
             x_cookies_file=env.get("SOCIAL_READER_X_COOKIES_FILE") or None,
             bilibili_cookies_file=env.get("SOCIAL_READER_BILIBILI_COOKIES_FILE") or None,
             youtube_cookies_file=env.get("SOCIAL_READER_YOUTUBE_COOKIES_FILE") or None,
+            instagram_cookies_file=env.get("SOCIAL_READER_INSTAGRAM_COOKIES_FILE") or None,
             douyin_proxy=env.get("SOCIAL_READER_DOUYIN_PROXY") or None,
             x_proxy=env.get("SOCIAL_READER_X_PROXY") or None,
             bilibili_proxy=env.get("SOCIAL_READER_BILIBILI_PROXY") or None,
             youtube_proxy=env.get("SOCIAL_READER_YOUTUBE_PROXY") or None,
+            instagram_proxy=env.get("SOCIAL_READER_INSTAGRAM_PROXY") or None,
             media_cache_ttl_sec=ttl,
             tesseract_path=env.get("SOCIAL_READER_TESSERACT_PATH") or None,
             ffmpeg_path=env.get("SOCIAL_READER_FFMPEG_PATH") or None,

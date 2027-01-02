@@ -28,7 +28,8 @@ from .adapters._ytdlp import Extract, access_error, extract_info, options
 from .adapters.bilibili import VIDEO_ID as BILIBILI_ID
 from .adapters.bilibili import bilibili_target, fetch_bilibili_subtitles
 from .adapters.douyin import POST_ID, _canonical, _post_parts
-from .adapters.x import STATUS_PATH, FetchJSON, fetch_x_subtitles
+from .adapters.instagram import SHORTCODE_RE as INSTAGRAM_ID, instagram_target
+from .adapters.x import STATUS_PATH, FetchJSON, fetch_x_subtitles, parse_x_post_path
 from .adapters.youtube import VIDEO_ID as YOUTUBE_ID
 from .adapters.youtube import TranscriptFetcher, canonical_youtube, fetch_youtube_subtitles, youtube_video_id
 from .config import Settings
@@ -51,6 +52,8 @@ def _id_url(value: str) -> str:
         return canonical_youtube(video_id)
     if prefix == "bilibili" and BILIBILI_ID.fullmatch(video_id):
         return f"https://www.bilibili.com/video/{video_id}"
+    if prefix in {"ig", "instagram"} and INSTAGRAM_ID.fullmatch(video_id):
+        return f"https://www.instagram.com/p/{video_id}/"
     if POST_ID.fullmatch(video_id):
         if prefix == "douyin":
             return _canonical("video", video_id)
@@ -69,6 +72,9 @@ def _target(
     if platform == "bilibili":
         return bilibili_target(url, settings=settings, use_byo_cookie=use_byo_cookie,
                                http_client=http_client, resolver=resolver)
+    if platform == "instagram":
+        return instagram_target(url, settings=settings, http_client=http_client, resolver=resolver,
+                                use_byo_cookie=use_byo_cookie)
     if platform == "douyin":
         if urlsplit(url).hostname.removesuffix(".") == "v.douyin.com":
             url = short_link(url, "douyin", settings, http_client, resolver, resolve_redirects, DOMAINS["douyin"],
@@ -78,9 +84,14 @@ def _target(
         if post := _post_parts(url):
             kind, video_id = post
             return video_id, _canonical(kind, video_id)
-    if platform == "x" and (match := STATUS_PATH.fullmatch(urlsplit(url).path)):
-        handle, video_id = match.group("handle", "id")
-        return video_id, f"https://x.com/{handle or 'i'}/status/{video_id}"
+    if platform == "x" and (parsed := parse_x_post_path(urlsplit(url).path)):
+        handle, video_id, is_article_path = parsed
+        canonical = (
+            f"https://x.com/i/article/{video_id}"
+            if is_article_path and handle is None
+            else f"https://x.com/{handle or 'i'}/status/{video_id}"
+        )
+        return video_id, canonical
     raise UrlGuardError("invalid_input", ID_HINT)
 
 
@@ -90,8 +101,15 @@ def _needs_redirect_network(raw: str, settings: Settings, http_client, resolver,
     if not match:
         return False
     url = match.group(0).rstrip(".,;:!?)]}")
-    host = (urlsplit(url).hostname or "").removesuffix(".").lower()
+    parts = urlsplit(url)
+    host = (parts.hostname or "").removesuffix(".").lower()
     platform = {"t.co": "x", "b23.tv": "bilibili", "v.douyin.com": "douyin"}.get(host)
+    if not platform and (
+        host == "instagr.am" or host.endswith(".instagr.am")
+        or ((host == "instagram.com" or host.endswith(".instagram.com"))
+            and (parts.path or "").lower().startswith("/share/"))
+    ):
+        platform = "instagram"
     if not platform:
         return False
     if http_client is None and resolver is None and not use_byo_cookie:
@@ -588,9 +606,17 @@ def get_transcript(
                         canonical_url, languages=languages, settings=settings, fetch_json=x_fetch_json, timing_result=result,
                         http_client=http_client, resolver=resolver, subtitle_downloader=subtitle_downloader,
                     )
-                    if fx_result is not None and (fx_result.ok or (fx_result.error and fx_result.error.code == "ssrf_blocked")):
+                    if fx_result is not None and (
+                        fx_result.ok
+                        or (fx_result.error and (
+                            fx_result.error.code == "ssrf_blocked"
+                            or (fx_result.error.code == "not_found" and "/article/" in (fx_result.canonical_url or ""))
+                        ))
+                    ):
                         return fx_result
-                if fx_result is not None and fx_result.error and fx_result.error.code == "no_transcript" and ytdlp_extract is None:
+                if fx_result is not None and fx_result.error and fx_result.error.code == "no_transcript" and (
+                    ytdlp_extract is None or fx_result.error.hint is not None
+                ):
                     return fx_result
                 if fx_result and fx_result.error and fx_result.error.code != "no_transcript":
                     result.warnings.extend(filter(None, [fx_result.error.message, fx_result.error.hint]))
@@ -614,6 +640,9 @@ def get_transcript(
                         return result
 
                 return with_cookie_access(platform, settings, use_byo_cookie, result, x_tracks)
+            if platform == "instagram":
+                result.warnings.append("The Instagram adapter does not expose public subtitle tracks.")
+                return result
             result.warnings.append("The Douyin adapter does not expose public subtitle tracks.")
             return result
 
@@ -640,12 +669,20 @@ def get_transcript(
             result.warnings.extend(filter(None, [result.error.message, result.error.hint]))
 
     if not allow_local_asr:
-        result.error = ErrorInfo(
-            code="no_transcript",
-            message="No usable public subtitles were found." if prefer_subtitles else "Subtitles were skipped.",
-            hint=f"Set allow_local_asr=True to transcribe audio locally. {ASR_HINT}",
-        )
-        if use_byo_cookie and (not prefer_subtitles or platform == "douyin"):
+        if not (result.error and result.error.code == "no_transcript" and result.error.hint):
+            if platform == "douyin" and "/note/" in (result.canonical_url or ""):
+                hint = (
+                    "Douyin /note/ links are usually image/text notes; use social-reader read or resolve instead. "
+                    f"If this link is a video, set allow_local_asr=True to transcribe audio locally. {ASR_HINT}"
+                )
+            else:
+                hint = f"Set allow_local_asr=True to transcribe audio locally. {ASR_HINT}"
+            result.error = ErrorInfo(
+                code="no_transcript",
+                message="No usable public subtitles were found." if prefer_subtitles else "Subtitles were skipped.",
+                hint=hint,
+            )
+        if use_byo_cookie and (not prefer_subtitles or platform in {"douyin", "instagram"}):
             return with_cookie_access(platform, settings, True, result, lambda _: result)
         return result
 
@@ -694,7 +731,7 @@ def get_transcript(
     from ._media_cache import has_cached_media
 
     try:
-        muxed = prefer_muxed and platform in {"x", "youtube", "bilibili"} and not audio_downloader
+        muxed = prefer_muxed and platform in {"x", "youtube", "bilibili", "instagram"} and not audio_downloader
         if muxed and not use_byo_cookie and has_cached_media(result, settings, "audio"):
             muxed = False
         return _remote_media(result, settings, use_byo_cookie or result.auth_mode_used == "byo_cookie",

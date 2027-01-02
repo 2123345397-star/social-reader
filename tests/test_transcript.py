@@ -221,3 +221,62 @@ def test_x_transcript_tries_fxembed_captions_before_ytdlp():
         subtitle_downloader=lambda *_: "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nDirect X caption.\n",
     )
     assert res.ok and res.source == "subtitles" and res.full_text == "Direct X caption."
+
+
+def test_x_article_transcript_skips_ytdlp_and_preserves_article_hint():
+    payload = {
+        "code": 200,
+        "tweet": {
+            "id": "903",
+            "author": {"screen_name": "writer"},
+            "article": {"title": "Essay", "content": {"blocks": [{"text": "Full article text."}]}},
+        },
+    }
+    res = transcript.get_transcript(
+        "https://x.com/writer/article/903",
+        settings=SETTINGS,
+        x_fetch_json=lambda *_: (200, payload),
+        ytdlp_extract=unexpected,
+    )
+    assert not res.ok and res.error.code == "no_transcript"
+    assert "X Article" in res.error.message
+    assert "resolve" in (res.error.hint or "").lower()
+
+
+def test_x_i_article_404_transcript_returns_not_found_without_ytdlp():
+    res = transcript.get_transcript(
+        "https://x.com/i/article/2138580793262010368",
+        settings=SETTINGS,
+        x_fetch_json=lambda *_: (404, None),
+        ytdlp_extract=unexpected,
+    )
+    assert not res.ok and res.error.code == "not_found"
+    assert res.canonical_url == "https://x.com/i/article/2138580793262010368"
+    assert "article_id" in (res.error.hint or "") and "tweet_id" in (res.error.hint or "")
+
+
+def test_ytdlp_unsupported_url_on_x_article_maps_to_no_transcript():
+    from yt_dlp.utils import DownloadError
+
+    def boom(url, opts):
+        raise DownloadError("ERROR: Unsupported URL: https://x.com/i/article/2046967448843210752")
+
+    res = transcript.get_transcript(
+        "https://x.com/writer/status/2047002598415221208",
+        settings=SETTINGS,
+        ytdlp_extract=boom,
+    )
+    assert not res.ok and res.error.code == "no_transcript"
+    assert "X Article" in res.error.message
+    assert "resolve_link" in (res.error.hint or "")
+
+
+def test_douyin_note_transcript_includes_note_hint():
+    res = transcript.get_transcript(
+        "https://www.douyin.com/note/7715989746723608165",
+        settings=SETTINGS,
+        ytdlp_extract=unexpected,
+    )
+    assert not res.ok and res.error.code == "no_transcript"
+    assert "/note/" in (res.error.hint or "") and "read" in (res.error.hint or "")
+

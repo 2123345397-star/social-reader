@@ -7,7 +7,7 @@ from typing import Any
 
 from .._deadline import remaining
 from ..config import Settings
-from ..cookies import with_cookie_access
+from ..cookies import cookie_hint, with_cookie_access
 from ..schemas import Author, ErrorInfo, MediaItem, Platform, ResolveResult
 from ..url_guard import classify_network_error, exception_chain, resolve_proxy
 from ._fields import epoch_utc, http_url, identifier, integer, items, number, record, text
@@ -15,17 +15,26 @@ from ._fields import epoch_utc, http_url, identifier, integer, items, number, re
 Extract = Callable[[str, dict[str, Any]], dict[str, Any]]
 PRIVATE_LOGGER = Logger("social-reader.private", level=CRITICAL + 1)
 BILIBILI_REFERER = "https://www.bilibili.com/"
+INSTAGRAM_REFERER = "https://www.instagram.com/"
 BILIBILI_LIMIT_HINT = ("Bilibili frequently triggers HTTP 412 risk control on cloud/datacenter IPs. "
                        "Try residential or alternate egress, or a local BYO cookie file on your own machine.")
+INSTAGRAM_LIMIT_HINT = (
+    "Instagram frequently blocks or rate-limits anonymous requests from cloud/datacenter IPs. "
+    f"Try from a residential network, or use a local cookie file. {cookie_hint('instagram')}"
+)
 HTTP_STATUS = re.compile(r"(?:^|\bhttp(?:/\d(?:\.\d)?)?(?: error)?\s+|\bstatus(?: code)?\s*[:=]?\s*|\()"
                          r"(401|403|404|410|412|429)\b", re.I)
 
 
 def options(settings: Settings, platform: Platform, cookie: Path | None = None) -> dict[str, Any]:
     # Let yt-dlp send its native browser User-Agent to Bilibili instead of a custom bot UA.
-    headers = {"Referer": BILIBILI_REFERER} if platform == "bilibili" else {}
+    headers = (
+        {"Referer": BILIBILI_REFERER} if platform == "bilibili"
+        else {"Referer": INSTAGRAM_REFERER} if platform == "instagram"
+        else {}
+    )
     host = {"youtube": "www.youtube.com", "bilibili": "www.bilibili.com",
-            "x": "x.com", "douyin": "www.douyin.com"}.get(platform)
+            "x": "x.com", "douyin": "www.douyin.com", "instagram": "www.instagram.com"}.get(platform)
     proxy = resolve_proxy(f"https://{host}/", ("http", "https", "socks5", "socks5h"),
                           proxy_url=settings.proxy_for(platform), trust_env_proxy=settings.trust_env_proxy)
     return {
@@ -85,9 +94,9 @@ def _auth_details(statuses: set[int], reason: str) -> list[str]:
 
 
 def access_error(exc: Exception, platform: Platform, settings: Settings | None = None) -> ErrorInfo:
-    label = {"youtube": "YouTube", "bilibili": "Bilibili", "x": "X", "douyin": "Douyin"}.get(
-        platform, "The platform",
-    )
+    label = {
+        "youtube": "YouTube", "bilibili": "Bilibili", "x": "X", "douyin": "Douyin", "instagram": "Instagram",
+    }.get(platform, "The platform")
     settings = settings or Settings()
     failure = classify_network_error(exc, label=label, trust_env_proxy=settings.trust_env_proxy,
                                      use_system_certs=settings.use_system_certs)
@@ -99,6 +108,12 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
             message=f"{label} video exceeds the {settings.max_download_mb} MiB download size limit.",
             hint="Try a lower-resolution stream or a shorter clip.",
         )
+    if platform == "instagram" and "there is no video in this post" in reason:
+        return ErrorInfo(
+            code="invalid_input",
+            message="This Instagram post is an image post with no video stream.",
+            hint="Use resolve_link / social-reader read to inspect the image URLs directly.",
+        )
     statuses = {value for cause in causes for value in (getattr(cause, "status", None), getattr(cause, "code", None),
                                                         getattr(getattr(cause, "response", None), "status_code", None))
                 if isinstance(value, int)}
@@ -109,10 +124,21 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
     if risk_control or 429 in statuses or "too many requests" in reason or "rate limit" in reason:
         details = _rate_limit_details(statuses, reason, platform)
         suffix = f" ({', '.join(details)})" if details else ""
+        rate_hint = (
+            BILIBILI_LIMIT_HINT if platform == "bilibili"
+            else INSTAGRAM_LIMIT_HINT if platform == "instagram"
+            else None
+        )
         return ErrorInfo(code="rate_limited", message=f"{label} is rate limiting requests{suffix}.",
-                         hint=BILIBILI_LIMIT_HINT if platform == "bilibili" else None)
+                         hint=rate_hint)
     if failure.code in {"dns_error", "tls_error", "timeout"}:
         return failure
+    if platform == "x" and "unsupported url" in reason and "/article/" in reason:
+        return ErrorInfo(
+            code="no_transcript",
+            message="X Article pages do not have a downloadable video/audio stream.",
+            hint="Use resolve_link / social-reader read to extract the article text.",
+        )
     if statuses & {401, 403} or any(term in reason for term in (
         "sign in", "sign-in", "login", "log in", "private", "blocked", "cookies", "members-only", "not a bot", "bot detection",
     )):
@@ -122,10 +148,12 @@ def access_error(exc: Exception, platform: Platform, settings: Settings | None =
             f"{label} requires sign-in to access subtitles for this video{suffix}."
             if "subtitle" in reason else f"{label} denied public access to this video{suffix}."
         )
-        return ErrorInfo(
-            code="auth_required", message=message,
-            hint="YouTube often blocks datacenter IPs. Residential connections work best." if platform == "youtube" else None,
+        auth_hint = (
+            "YouTube often blocks datacenter IPs. Residential connections work best." if platform == "youtube"
+            else INSTAGRAM_LIMIT_HINT if platform == "instagram"
+            else None
         )
+        return ErrorInfo(code="auth_required", message=message, hint=auth_hint)
     if platform == "bilibili":
         if -404 not in statuses and not re.search(r"(?<!\w)-404\b", reason):
             return failure

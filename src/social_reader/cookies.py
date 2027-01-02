@@ -52,7 +52,11 @@ class _Cookie(NamedTuple):
 
 
 def _cookies(path: Path, platform: Platform) -> Iterator[_Cookie]:
-    domains = ("x.com", "twitter.com") if platform == "x" else DOMAINS[platform]
+    domains = (
+        ("x.com", "twitter.com") if platform == "x"
+        else ("instagram.com",) if platform == "instagram"
+        else DOMAINS[platform]
+    )
     try:
         with path.open("rb") as stream:
             data = stream.read(LIMIT + 1)

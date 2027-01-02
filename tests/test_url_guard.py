@@ -33,11 +33,17 @@ def test_extract_rejects_text_without_http_url():
     [
         "www.douyin.com", "iesdouyin.com", "mobile.TWITTER.com", "x.com", "api.fxtwitter.com",
         "vxtwitter.com", "fixupx.com", "t.co", "bilibili.com", "b23.tv", "youtube.com", "youtu.be",
+        "instagram.com", "www.instagram.com", "instagr.am",
     ],
 )
 def test_allowlisted_domains(host):
     url = f"https://{host}/post"
     assert validate_url(url, resolver=public_dns) == url
+
+
+def test_instagram_cdn_domains_in_media_proxy_allowlist():
+    assert "cdninstagram.com" in url_guard.MEDIA_PROXY_DOMAINS
+    assert "fbcdn.net" in url_guard.MEDIA_PROXY_DOMAINS
 
 
 @pytest.mark.parametrize(
@@ -226,3 +232,192 @@ def test_cdn_https_high_port_is_only_allowed_for_media_downloads(tmp_path):
         )
     assert out.read_bytes() == b"mp4"
     assert seen == [("93.184.216.34", 20443, "edge.jspcdn.cn:20443", "edge.jspcdn.cn")]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        TimeoutError("timed out"),
+        ConnectionResetError("reset by peer"),
+        ConnectionAbortedError("aborted"),
+        BrokenPipeError("broken pipe"),
+        url_guard.ssl.SSLEOFError("unexpected eof"),
+        httpx.RemoteProtocolError("peer closed connection"),
+        httpx.ReadError("read failed"),
+        httpx.DecodingError("bad gzip stream"),
+        url_guard.http.client.IncompleteRead(b"partial", 404),
+        url_guard.http.client.RemoteDisconnected("closed"),
+        url_guard.json.JSONDecodeError("Unterminated string", "{", 403),
+        url_guard.zlib.error("Error -5 while decompressing"),
+        EOFError("truncated stream"),
+    ],
+)
+def test_retry_transient_retries_up_to_three_attempts_and_succeeds(monkeypatch, exc):
+    sleeps = []
+    monkeypatch.setattr(url_guard, "sleep", sleeps.append)
+    attempts = 0
+
+    def flaky():
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise exc
+        return "ok"
+
+    assert url_guard.is_transient_error(exc) is True
+    assert url_guard._is_transient(exc) is True
+    assert url_guard.retry_transient(flaky) == "ok"
+    assert attempts == 3
+    assert sleeps == [0.4, 1.0]
+
+
+def test_retry_transient_raises_after_three_attempts(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(url_guard, "sleep", sleeps.append)
+    attempts = 0
+
+    def always_truncated():
+        nonlocal attempts
+        attempts += 1
+        raise url_guard.http.client.IncompleteRead(b"abc", 100)
+
+    with pytest.raises(url_guard.http.client.IncompleteRead):
+        url_guard.retry_transient(always_truncated)
+    assert attempts == 3
+    assert sleeps == [0.4, 1.0]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        url_guard.ssl.SSLCertVerificationError(1, "certificate verify failed"),
+        UrlGuardError("ssrf_blocked", "blocked"),
+        httpx.HTTPStatusError("404", request=httpx.Request("GET", "https://x.com"), response=httpx.Response(404)),
+        httpx.HTTPStatusError("429", request=httpx.Request("GET", "https://x.com"), response=httpx.Response(429)),
+        OSError("HTTP 403 Forbidden"),
+    ],
+)
+def test_retry_transient_never_retries_non_transient_or_client_errors(monkeypatch, exc):
+    sleeps = []
+    monkeypatch.setattr(url_guard, "sleep", sleeps.append)
+    attempts = 0
+
+    def failing():
+        nonlocal attempts
+        attempts += 1
+        raise exc
+
+    assert url_guard.is_transient_error(exc) is False
+    with pytest.raises(type(exc)):
+        url_guard.retry_transient(failing)
+    assert attempts == 1
+    assert sleeps == []
+
+
+def test_guarded_public_media_download_retries_transport_error_and_short_content_length(monkeypatch, tmp_path):
+    monkeypatch.setattr(url_guard, "sleep", lambda _: None)
+
+    # Case 1: transport error on attempt 1 (verifies _is_transient NameError is fixed)
+    calls = 0
+
+    def transport_flaky(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadError("connection dropped")
+        return httpx.Response(200, content=b"complete-video", headers={"Content-Length": "14"})
+
+    with httpx.Client(transport=httpx.MockTransport(transport_flaky)) as client:
+        out = url_guard.guarded_public_media_download(
+            "https://video.twimg.com/clip.mp4",
+            tmp_path / "ok.mp4",
+            timeout=10,
+            max_redirects=2,
+            headers={"User-Agent": "test"},
+            resolver=public_dns,
+            client=client,
+        )
+    assert out.read_bytes() == b"complete-video"
+    assert calls == 2
+
+    # Case 2: truncated body shorter than Content-Length retries and succeeds
+    calls2 = 0
+
+    class ShortStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"part"
+
+    def truncated_once(request):
+        nonlocal calls2
+        calls2 += 1
+        if calls2 == 1:
+            return httpx.Response(200, headers={"Content-Length": "10"}, stream=ShortStream())
+        return httpx.Response(200, content=b"0123456789", headers={"Content-Length": "10"})
+
+    with httpx.Client(transport=httpx.MockTransport(truncated_once)) as client:
+        out2 = url_guard.guarded_public_media_download(
+            "https://video.twimg.com/clip2.mp4",
+            tmp_path / "ok2.mp4",
+            timeout=10,
+            max_redirects=2,
+            headers={"User-Agent": "test"},
+            resolver=public_dns,
+            client=client,
+        )
+    assert out2.read_bytes() == b"0123456789"
+    assert calls2 == 2
+
+    # Case 3: persistent short Content-Length fails cleanly and removes partial file
+    dest3 = tmp_path / "incomplete.mp4"
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, headers={"Content-Length": "10"}, stream=ShortStream()))
+    ) as client:
+        with pytest.raises(UrlGuardError) as raised:
+            url_guard.guarded_public_media_download(
+                "https://video.twimg.com/clip3.mp4",
+                dest3,
+                timeout=10,
+                max_redirects=2,
+                headers={"User-Agent": "test"},
+                resolver=public_dns,
+                client=client,
+            )
+    assert raised.value.code == "upstream_error"
+    assert not dest3.exists()
+
+
+def test_truncated_download_with_404_byte_count_still_retries(monkeypatch, tmp_path):
+    monkeypatch.setattr(url_guard, "sleep", lambda _: None)
+    assert url_guard.is_transient_error(
+        httpx.RemoteProtocolError("Incomplete media download: received 404 of 1000 bytes.")
+    ) is True
+    assert url_guard.is_transient_error(
+        httpx.RemoteProtocolError("Incomplete media download: received 429 of 1000 bytes.")
+    ) is True
+
+    calls = 0
+
+    class Short404Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"x" * 404
+
+    def respond(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, headers={"Content-Length": "1000"}, stream=Short404Stream())
+        return httpx.Response(200, content=b"y" * 1000, headers={"Content-Length": "1000"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        out = url_guard.guarded_public_media_download(
+            "https://video.twimg.com/clip404.mp4",
+            tmp_path / "ok404.mp4",
+            timeout=10,
+            max_redirects=2,
+            headers={"User-Agent": "test"},
+            resolver=public_dns,
+            client=client,
+        )
+    assert len(out.read_bytes()) == 1000
+    assert calls == 2
+

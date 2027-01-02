@@ -1,5 +1,7 @@
+import http.client
 import json
 import re
+import zlib
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -17,23 +19,110 @@ from ..config import Settings
 from ..cookies import cookie_hint
 from ..schemas import Author, ErrorCode, ErrorInfo, MediaItem, ResolveResult, TranscriptResult
 from ..url_guard import (
-    Resolver, UrlGuardError, retry_transient, classify_network_error, guarded_public_media_download, resolve_proxy, system_ssl_context,
+    Resolver, UrlGuardError, _safe_reason, classify_network_error, exception_chain,
+    guarded_public_media_download, resolve_proxy, retry_transient, system_ssl_context,
 )
 from ._fields import epoch_utc, hashtags, http_url, identifier, integer, items, number, record, text
 from ._subtitles import DEFAULT_LANGUAGES, SubtitleDownloader, read_tracks
 
 API = "https://api.fxtwitter.com"
+MAX_JSON_BYTES = 4 * 1024 * 1024
+READ_CHUNK_BYTES = 64 * 1024
 STATUS_PATH = re.compile(
-    r"/(?:(?P<handle>[A-Za-z0-9_]{1,30})/status(?:es)?/|i/web/status/)"
+    r"/(?:(?P<handle>[A-Za-z0-9_]{1,30})/(?P<kind>status(?:es)?|article)/|i/web/status/)"
     r"(?P<id>[0-9]+)(?:/(?:photo|video)/[0-9]+)?/?"
+)
+_MEDIA_SUFFIX_RE = re.compile(r"/(?:photo|video)/[0-9]+/?$")
+_ARTICLE_STUB_URL = re.compile(
+    r"https?://(?:t\.co/[A-Za-z0-9]+|(?:(?:www|mobile)\.)?(?:x|twitter)\.com/(?:i|[A-Za-z0-9_]{1,30})/article/[0-9]+/?)(?:\?[^\s]*)?",
+    re.IGNORECASE,
 )
 HANDLE = re.compile(r"[A-Za-z0-9_]{1,30}")
 FetchJSON = Callable[[str, float], tuple[int, dict | None]]
 
 
+def parse_x_post_path(path: str) -> tuple[str | None, str, bool] | None:
+    """Parse an X post/article path into (handle_or_None, post_id, is_article_path)."""
+    match = STATUS_PATH.fullmatch(path)
+    if match is None:
+        return None
+    is_article = match.group("kind") == "article"
+    if is_article and _MEDIA_SUFFIX_RE.search(path):
+        return None
+    handle = match.group("handle")
+    handle = handle if handle and handle.lower() != "i" else None
+    return handle, match.group("id"), is_article
+
+
+def _i_article_not_found_error() -> ErrorInfo:
+    return ErrorInfo(
+        code="not_found",
+        message="FxEmbed could not find this X Article by its /i/article/ ID.",
+        hint="x.com/i/article/<article_id> URLs use an internal article ID that requires X login and cannot be mapped "
+             "publicly. Open the article's X post and pass its https://x.com/<handle>/status/<tweet_id> or "
+             "https://x.com/<handle>/article/<tweet_id> URL instead.",
+    )
+
+
+def _fxembed_error(exc: BaseException, settings: Settings) -> ErrorInfo:
+    err = classify_network_error(
+        exc,
+        label="FxEmbed (X)",
+        trust_env_proxy=settings.trust_env_proxy,
+        use_system_certs=settings.use_system_certs,
+    )
+    if err.code == "upstream_error" and any(
+        isinstance(e, (http.client.IncompleteRead, json.JSONDecodeError, zlib.error, EOFError))
+        for e in exception_chain(exc)
+    ):
+        return ErrorInfo(
+            code="upstream_error",
+            message=f"FxEmbed (X) returned a truncated or unreadable response after retries: {_safe_reason(exc)}",
+            hint="The upstream response was cut off in transit. Retry the request or check connectivity to api.fxtwitter.com.",
+        )
+    return err
+
+
 class _NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _header_value(headers, name: str) -> str | None:
+    if headers is None:
+        return None
+    value = headers.get(name)
+    if value is not None:
+        return str(value)
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, val in headers.items():
+            if str(key).lower() == target:
+                return str(val)
+    return None
+
+
+def _decompress_limited(raw: bytes, encoding: str, limit: int) -> bytes | None:
+    if encoding in {"gzip", "x-gzip"}:
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decompressor = zlib.decompressobj()
+    else:
+        return raw
+    out = bytearray()
+    view = memoryview(raw)
+    for offset in range(0, len(raw), READ_CHUNK_BYTES):
+        chunk = decompressor.decompress(view[offset : offset + READ_CHUNK_BYTES], limit - len(out) + 1)
+        out.extend(chunk)
+        if len(out) > limit or decompressor.unconsumed_tail:
+            return None
+    tail = decompressor.flush(limit - len(out) + 1)
+    out.extend(tail)
+    if len(out) > limit:
+        return None
+    if not decompressor.eof:
+        raise EOFError("Truncated compressed response stream.")
+    return bytes(out)
 
 
 def _fetch_json(url: str, timeout: float, user_agent: str, *, trust_env_proxy: bool = False,
@@ -43,16 +132,54 @@ def _fetch_json(url: str, timeout: float, user_agent: str, *, trust_env_proxy: b
     handler = ProxyHandler({urlsplit(url).scheme: proxy}) if proxy else ProxyHandler({})
     tls = [HTTPSHandler(context=system_ssl_context())] if use_system_certs else []
     opener = build_opener(handler, _NoRedirects(), *tls)
-    request = Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
+    request = Request(
+        url,
+        headers={
+            "User-Agent": user_agent,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        },
+    )
     return retry_transient(lambda: _open_json(opener, request, remaining(timeout)))
 
 
 def _open_json(opener, request, timeout):
     try:
         with opener.open(request, timeout=timeout) as response:
-            body = response.read(4 * 1024 * 1024 + 1)
-            if len(body) > 4 * 1024 * 1024:
+            headers = getattr(response, "headers", None)
+            expected_len: int | None = None
+            raw_len = _header_value(headers, "Content-Length")
+            if raw_len is not None:
+                try:
+                    parsed_len = int(raw_len.strip())
+                    if parsed_len >= 0:
+                        expected_len = parsed_len
+                except ValueError:
+                    expected_len = None
+            if expected_len is not None and expected_len > MAX_JSON_BYTES:
                 return response.status, None
+            buf = bytearray()
+            while True:
+                chunk = response.read(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_JSON_BYTES:
+                    return response.status, None
+            raw = bytes(buf)
+            if expected_len is not None and len(raw) < expected_len:
+                raise http.client.IncompleteRead(raw, expected_len - len(raw))
+            encoding = (_header_value(headers, "Content-Encoding") or "").strip().lower()
+            if encoding in {"gzip", "x-gzip", "deflate"}:
+                raw = _decompress_limited(raw, encoding, MAX_JSON_BYTES)
+                if raw is None:
+                    return response.status, None
+            try:
+                body = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if exc.end == len(raw):
+                    raise http.client.IncompleteRead(raw) from exc
+                raise
             return response.status, record(json.loads(body))
     except HTTPError as exc:
         with exc:
@@ -78,11 +205,52 @@ def _published_at(tweet: dict) -> str | None:
     return None
 
 
-def _format_block(block: dict) -> str | None:
-    body = text(block.get("text"))
-    if not body:
-        return None
+def _entity_map(content: dict) -> dict[str, dict]:
+    raw = content.get("entityMap") or content.get("entity_map")
+    mapping: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            val = record(v)
+            mapping[str(k)] = record(val.get("value")) if isinstance(val.get("value"), dict) else val
+    elif isinstance(raw, list):
+        for entry in raw:
+            item = record(entry)
+            key = item.get("key")
+            if key is not None:
+                val = record(item.get("value")) or item
+                mapping[str(key)] = val
+    return mapping
+
+
+def _format_block(block: dict, entities: dict[str, dict] | None = None) -> str | None:
     kind = text(block.get("type"))
+    body = text(block.get("text"))
+    if kind == "atomic" or not body:
+        snippets: list[str] = []
+        seen_keys: set[str] = set()
+        for entry in items(block.get("entityRanges") or block.get("entity_ranges")):
+            key = record(entry).get("key")
+            if key is None:
+                continue
+            key_str = str(key)
+            if key_str in seen_keys:
+                continue
+            seen_keys.add(key_str)
+            entity = (entities or {}).get(key_str)
+            if not entity:
+                continue
+            etype = (text(entity.get("type")) or "").upper()
+            data = record(entity.get("data"))
+            if etype == "MARKDOWN":
+                if md := text(data.get("markdown")):
+                    snippets.append(md)
+            elif etype == "TWEET":
+                if tid := identifier(data.get("tweetId") or data.get("tweet_id")):
+                    snippets.append(f"https://x.com/i/status/{tid}")
+        if snippets:
+            return "\n\n".join(snippets)
+        if not body:
+            return None
     if kind == "header-one":
         return f"# {body}"
     if kind == "header-two":
@@ -102,8 +270,10 @@ def _format_block(block: dict) -> str | None:
 
 def _article_text(article: dict) -> str | None:
     content = article.get("content")
-    blocks = items(record(content).get("blocks") or content or article.get("blocks"))
-    paragraphs = [_format_block(record(block)) for block in blocks]
+    content_rec = record(content)
+    blocks = items(content_rec.get("blocks") or content or article.get("blocks"))
+    entities = _entity_map(content_rec)
+    paragraphs = [_format_block(record(block), entities) for block in blocks]
     return (
         "\n\n".join(filter(None, paragraphs))
         or text(content)
@@ -117,34 +287,51 @@ def _tweet_text(tweet: dict) -> str:
     base = text(tweet.get("text"))
     raw = text(record(tweet.get("raw_text")).get("text"))
     body = raw if raw and (not base or len(raw) > len(base)) else base
-    parts = [body, _article_text(article)]
+    article_body = _article_text(article)
+    if article_body and body and _ARTICLE_STUB_URL.fullmatch(body):
+        body = None
+    parts = [body, article_body]
     return "\n\n".join(dict.fromkeys(filter(None, parts)))
 
 
 def _article_media_item(entity: dict) -> MediaItem | None:
     info = record(entity.get("media_info")) or entity
-    if url := http_url(info.get("original_img_url") or info.get("url")):
+    orig = record(info.get("original_info"))
+    typename = text(info.get("__typename"))
+    video_info = record(info.get("video_info"))
+    raw_variants = items(video_info.get("variants")) or items(info.get("variants"))
+    if typename in {"ApiVideo", "ApiGif"} or raw_variants:
+        variants = [
+            record(v) for v in raw_variants
+            if http_url(record(v).get("url")) and "mp4" in (text(record(v).get("content_type")) or "mp4").lower()
+        ]
+        if variants:
+            best = max(variants, key=lambda v: integer(v.get("bitrate") or v.get("bit_rate")) or 0)
+            ms = number(video_info.get("duration_millis"))
+            if ms is None:
+                ms = number(info.get("duration_millis"))
+            return MediaItem(
+                type="video",
+                url=best["url"],
+                cover_url=http_url(
+                    info.get("preview_image_url")
+                    or info.get("thumbnail_url")
+                    or info.get("media_url_https")
+                    or info.get("original_img_url")
+                ),
+                width=integer(orig.get("width") or info.get("width")),
+                height=integer(orig.get("height") or info.get("height")),
+                duration_sec=(ms / 1000) if ms is not None else None,
+                duration_source="metadata" if ms is not None else None,
+            )
+        return None
+    if url := http_url(info.get("original_img_url") or info.get("media_url_https") or info.get("url")):
         return MediaItem(
             type="image",
             url=url,
             alt_text=text(info.get("alt_text") or info.get("altText")),
-            width=integer(info.get("original_img_width") or info.get("width")),
-            height=integer(info.get("original_img_height") or info.get("height")),
-        )
-    variants = [
-        record(v) for v in items(info.get("variants"))
-        if http_url(record(v).get("url")) and "mp4" in (text(record(v).get("content_type")) or "mp4").lower()
-    ]
-    if variants:
-        best = max(variants, key=lambda v: integer(v.get("bit_rate")) or 0)
-        return MediaItem(
-            type="video",
-            url=best["url"],
-            cover_url=http_url(info.get("preview_image_url") or info.get("thumbnail_url")),
-            width=integer(info.get("width")),
-            height=integer(info.get("height")),
-            duration_sec=(ms / 1000) if (ms := number(info.get("duration_millis"))) is not None else None,
-            duration_source="metadata" if ms is not None else None,
+            width=integer(info.get("original_img_width") or orig.get("width") or info.get("width")),
+            height=integer(info.get("original_img_height") or orig.get("height") or info.get("height")),
         )
     return None
 
@@ -256,6 +443,36 @@ def _public_post(path, settings, enabled=True, *, tweet_id: str | None = None):
     ), enabled=enabled)
 
 
+def _is_player_card(card: object) -> bool:
+    if not card:
+        return False
+    if isinstance(card, str):
+        return any(k in card.lower() for k in ("player", "video", "audio", "broadcast", "amplify"))
+    if isinstance(card, dict):
+        for key in ("name", "card_name", "type", "binding_values"):
+            val = card.get(key)
+            if isinstance(val, str) and any(k in val.lower() for k in ("player", "video", "audio", "broadcast", "amplify")):
+                return True
+        return False
+    return True
+
+
+def _has_unknown_media_hint(post: dict) -> bool:
+    if not post:
+        return False
+    media = record(post.get("media"))
+    is_article_post = bool(_article_text(record(post.get("article"))))
+    card_val = post.get("card") or media.get("card")
+    has_ambiguous_card = _is_player_card(card_val) if is_article_post else bool(card_val)
+    return bool(
+        has_ambiguous_card
+        or media.get("external")
+        or (post.get("media") and not isinstance(post["media"], dict))
+        or any(media.get(k) for k in ("videos", "gifs", "audio"))
+        or any(record(m).get("type") == "unknown" for m in items(media.get("all")))
+    )
+
+
 def resolve_x(
     url: str,
     *,
@@ -265,17 +482,20 @@ def resolve_x(
     fetch_json: FetchJSON | None = None,
     cache_enabled: bool = True,
 ) -> ResolveResult:
-    match = STATUS_PATH.fullmatch(urlsplit(url).path)
-    if match is None:
+    parsed = parse_x_post_path(urlsplit(url).path)
+    if parsed is None:
         return ResolveResult(
             ok=False,
             platform="x",
             error=ErrorInfo(code="invalid_input", message="Provide an X/Twitter post URL with a numeric ID."),
         )
-    handle, tweet_id = match.group("handle", "id")
-    handle = handle if handle and handle.lower() != "i" else None
+    handle, tweet_id, is_article_path = parsed
     settings = settings or Settings.from_env()
-    canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
+    canonical_url = (
+        f"https://x.com/i/article/{tweet_id}"
+        if is_article_path and handle is None
+        else f"https://x.com/{handle or 'i'}/status/{tweet_id}"
+    )
 
     if use_byo_cookie:
         message = ("resolve_link reads X through public FxEmbed without cookies. "
@@ -292,9 +512,8 @@ def resolve_x(
         except HTTPError as exc:
             with exc:
                 return exc.code, {}
-        except (httpx.HTTPError, OSError, ValueError) as exc:
-            err = classify_network_error(exc, label="FxEmbed (X)", trust_env_proxy=settings.trust_env_proxy,
-                                         use_system_certs=settings.use_system_certs)
+        except (httpx.HTTPError, http.client.HTTPException, OSError, ValueError, zlib.error) as exc:
+            err = _fxembed_error(exc, settings)
             raise UrlGuardError(err.code, err.message, err.hint) from None
         payload = record(payload)
         return (integer(payload.get("code")) or status if status == 200 else status), payload
@@ -309,6 +528,11 @@ def resolve_x(
         code: ErrorCode = {
             401: "auth_required", 403: "auth_required", 404: "not_found", 410: "not_found", 412: "rate_limited", 429: "rate_limited",
         }.get(status, "upstream_error")
+        if code == "not_found" and is_article_path and handle is None:
+            return ResolveResult(
+                ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
+                error=_i_article_not_found_error(),
+            )
         message = {
             "auth_required": "FxEmbed could not access this post without a login.",
             "not_found": "FxEmbed could not find this post.",
@@ -326,6 +550,8 @@ def resolve_x(
     if author_handle and HANDLE.fullmatch(author_handle):
         canonical_url = f"https://x.com/{author_handle}/status/{tweet_id}"
         author_url = author_url or f"https://x.com/{author_handle}"
+    else:
+        canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
 
     content = _tweet_text(tweet)
     explicit_tags = items(tweet.get("hashtags")) or items(record(tweet.get("entities")).get("hashtags"))
@@ -387,11 +613,7 @@ def resolve_x(
     if any(m.type in {"video", "audio"} for m in result.media_urls):
         result.media_status = "confirmed_av"
     elif not any(m.type == "unknown" for m in result.media_urls) and not any(
-        p.get("card") or record(p.get("media")).get("external") or
-        (p.get("media") and not isinstance(p["media"], dict)) or
-        any(record(p.get("media")).get(k) for k in ("videos", "gifs", "audio", "card")) or
-        any(record(m).get("type") == "unknown" for m in items(record(p.get("media")).get("all")))
-        for p in (tweet, quote, *thread_posts)
+        _has_unknown_media_hint(p) for p in (tweet, quote, *thread_posts)
     ):
         result.media_status = "confirmed_non_av"
     return result
@@ -412,13 +634,16 @@ def fetch_x_subtitles(
     timing_result: TranscriptResult | None = None,
 ) -> TranscriptResult | None:
     """Try FxEmbed video captions without login before falling back to yt-dlp."""
-    match = STATUS_PATH.fullmatch(urlsplit(url).path)
-    if match is None:
+    parsed = parse_x_post_path(urlsplit(url).path)
+    if parsed is None:
         return None
-    handle, tweet_id = match.group("handle", "id")
-    handle = handle if handle and handle.lower() != "i" else None
+    handle, tweet_id, is_article_path = parsed
     settings = settings or Settings.from_env()
-    canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
+    canonical_url = (
+        f"https://x.com/i/article/{tweet_id}"
+        if is_article_path and handle is None
+        else f"https://x.com/{handle or 'i'}/status/{tweet_id}"
+    )
     path = f"/{handle}/status/{tweet_id}" if handle else f"/status/{tweet_id}"
     cache_enabled = fetch_json is None and http_client is None and resolver is None
     cached = cache_enabled and has_cached_lookup("post", _post_cache_key(path, tweet_id), settings, "x")
@@ -431,19 +656,34 @@ def fetch_x_subtitles(
     except UrlGuardError as exc:
         return TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
                                 error=ErrorInfo(code=exc.code, message=exc.message, hint=exc.hint))
-    except (httpx.HTTPError, OSError, ValueError) as exc:
-        err = classify_network_error(exc, label="FxEmbed (X)", trust_env_proxy=settings.trust_env_proxy,
-                                     use_system_certs=settings.use_system_certs)
+    except HTTPError as exc:
+        with exc:
+            status, payload = exc.code, {}
+    except (httpx.HTTPError, http.client.HTTPException, OSError, ValueError, zlib.error) as exc:
+        err = _fxembed_error(exc, settings)
         return TranscriptResult(ok=False, platform="x", id=tweet_id, canonical_url=canonical_url, error=err)
     payload = record(payload)
+    effective_status = integer(payload.get("code")) or status if status == 200 else status
     tweet = record(payload.get("tweet") or payload.get("status"))
-    if status != 200 or not tweet:
+    if effective_status != 200 or not tweet:
+        if effective_status in {404, 410} and is_article_path and handle is None:
+            return TranscriptResult(
+                ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
+                error=_i_article_not_found_error(),
+            )
         return None
+
+    author_handle = text(record(tweet.get("author")).get("screen_name") or record(tweet.get("author")).get("username"))
+    if author_handle and HANDLE.fullmatch(author_handle):
+        canonical_url = f"https://x.com/{author_handle}/status/{tweet_id}"
+    else:
+        canonical_url = f"https://x.com/{handle or 'i'}/status/{tweet_id}"
 
     duration = None
     manual: dict[str, list[dict]] = {}
     auto: dict[str, list[dict]] = {}
-    for source in (tweet, record(tweet.get("quote") or tweet.get("quoted_tweet"))):
+    quote = record(tweet.get("quote") or tweet.get("quoted_tweet"))
+    for source in (tweet, quote):
         for video in items(record(source.get("media")).get("videos")):
             for cap in items(record(video).get("captions")):
                 if duration is None:
@@ -457,6 +697,19 @@ def fetch_x_subtitles(
                 if cap_url := http_url(cap.get("url")):
                     target_bucket.setdefault(lang, []).append({"ext": fmt, "url": cap_url})
     if not manual and not auto:
+        has_video = any(
+            items(record(src.get("media")).get("videos"))
+            for src in (tweet, quote)
+        ) or any(m.type == "video" for m in _media(tweet))
+        if record(tweet.get("article")) and not has_video:
+            return TranscriptResult(
+                ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
+                error=ErrorInfo(
+                    code="no_transcript",
+                    message="This X Article has no video or audio track.",
+                    hint="Read the article text from resolve_link / social-reader resolve.",
+                ),
+            )
         return TranscriptResult(
             ok=False, platform="x", id=tweet_id, canonical_url=canonical_url,
             error=ErrorInfo(code="no_transcript", message="No public captions were found in FxEmbed metadata."),

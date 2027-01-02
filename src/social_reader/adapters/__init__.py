@@ -22,6 +22,12 @@ def resolve_youtube(*args, **kwargs):
     return resolve_youtube(*args, **kwargs)
 
 
+def resolve_instagram(*args, **kwargs):
+    from .instagram import resolve_instagram
+
+    return resolve_instagram(*args, **kwargs)
+
+
 def detect_platform(url: str) -> Platform:
     try:
         host = (urlsplit(url).hostname or "").removesuffix(".")
@@ -62,6 +68,8 @@ def resolve_link(
             return resolve_youtube(url, settings=settings, use_byo_cookie=use_byo_cookie)
         if platform == "bilibili":
             return resolve_bilibili(url, settings=settings, use_byo_cookie=use_byo_cookie)
+        if platform == "instagram":
+            return resolve_instagram(url, settings=settings, use_byo_cookie=use_byo_cookie)
         raise UrlGuardError("unsupported_domain", "The link host is outside the supported domains.")
     except UrlGuardError as exc:
         return ResolveResult(
