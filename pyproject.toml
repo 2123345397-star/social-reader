@@ -1,6 +1,6 @@
 [project]
 name = "social-reader"
-version = "0.3.5"
+version = "0.3.6"
 description = "Read public posts, transcripts and video frames from X, YouTube, Bilibili and Douyin via CLI or MCP."
 readme = "README.md"
 requires-python = ">=3.11"

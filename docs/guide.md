@@ -2,7 +2,7 @@
 
 [English home](../README.md) · [简体中文](../README.zh-CN.md) · [Cloud agents](cloud-agents.md) · [Security](../SECURITY.md)
 
-The home page installs [v0.3.5](https://github.com/2123345397-star/social-reader/releases/tag/v0.3.5). This guide covers the current checkout. To try unreleased changes, run `uv sync --frozen` in the repository and prefix each command below with `uv run --frozen`.
+The home page installs [v0.3.6](https://github.com/2123345397-star/social-reader/releases/tag/v0.3.6). This guide covers the current checkout. To try unreleased changes, run `uv sync --frozen` in the repository and prefix each command below with `uv run --frozen`.
 
 ## Read the result
 
@@ -40,7 +40,7 @@ For example, a photo post with only body text and image links can produce these 
 }
 ```
 
-In v0.3.5 a photo URL alone can trigger a visual status. For photos use MCP `resolve_link(include_images=true)` and check the actual image blocks, up to four. A video thumbnail cannot establish what happens in the video. Confidence scores do not establish factual accuracy. Check names and technical terms against the source.
+A photo URL alone can trigger a visual status. For photos use MCP `resolve_link(include_images=true)` and check the actual image blocks, up to four. A video thumbnail cannot establish what happens in the video. Confidence scores do not establish factual accuracy. Check names and technical terms against the source.
 
 ## Platforms
 

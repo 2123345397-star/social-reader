@@ -2,6 +2,17 @@
 
 All notable changes to `social-reader` are documented in this file.
 
+## [0.3.6] - 2027-01-01
+
+### Fixed
+- **X long-form (Article) reading**: shared streaming HTTP layer with completeness checks (Content-Length/gzip) and retries (3 attempts) so truncated FxEmbed JSON / `IncompleteRead` no longer fails resolve/read; `/<handle>/article/<id>` is parsed natively (entityMap markdown/tweets/video), `/i/article/<id>` returns a clear `not_found` hint, and yt-dlp `Unsupported URL` is mapped to a meaningful status.
+- **Douyin long-form**: truncation retries, title dedup, `article_info`/`seo_info`, `/article/` and `/gallery/` aliases, note/video cross-kind classification; `download_douyin_video` rejects notes.
+- **Search recall**: Bing is now tried before DuckDuckGo in `auto`, DDG has a 60s cooldown after rate limiting, Bing News RSS for X with `/news/apiclick` unwrapping, and relevance filtering checks title + snippet + URL. Redirects are limited to same-domain public Bing/YouTube (https downgrade blocked; none for credentialed providers).
+
+### Added
+- **YouTube search** (`search youtube`, `--provider youtube`, MCP `search_social_links`) via Innertube with `ytInitialData` fallback.
+- **Instagram adapter** (`resolve` / `read` / `search` diagnostics) with embed/public-page parsing, explicit unsupported/auth reasons, and optional BYO cookies/proxy (`SOCIAL_READER_INSTAGRAM_COOKIES_FILE`, `SOCIAL_READER_INSTAGRAM_PROXY`).
+
 ## [0.3.5] - 2026-12-30
 
 ### Fixed
